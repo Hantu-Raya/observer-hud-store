@@ -6,7 +6,7 @@
 // as ../v1/, but its own prefix, keys and ops. The data stays in this origin's localStorage in Steam's CEF
 // profile, not on a server. Keys (never those of other pages; v1's state key is only read, once, to migrate):
 //   <BASE>/state    OHS1.<fnv1a32>.<{s:1,state}>, at most 8192 chars (the editor's whole setup)
-//   <BASE>/matches  { v:2, T:[[name,tag,logo],...], m:[{a,b,t:[i,j],o,w,s,id,at},...] } at most 32768 chars;
+//   <BASE>/matches  { v:2, T:[[name,tag,logo],...], m:[{a,b,t:[i,j],o,w,s,g,id,at},...] } at most 32768 chars;
 //                   a card is deleted 2 days after its at (CARD_TTL), by the next request that reads the key
 // Replies are cut at 4096 chars by the game (HTMLTitle), so no reply may be longer than TITLE_MAX: the
 // state is read in pieces (r with s = offset) and one match card is asked for by its accounts (q).
@@ -89,12 +89,12 @@
     return /^https?:\/\/[A-Za-z0-9.-]+(:\d{1,5})?([\/?#].*)?$/i.test(u) ? u : "";
   }
   // A card as the pak sends it: { a:[ids], b:[ids], t:[[name,tag,logo],[name,tag,logo]], r:[org,logo]|0, w,
-  // s:[amber wins, sapphire wins, bestOf]|0, id, at }; returns the clean card or null. Names and URLs that are not
+  // s:[amber wins, sapphire wins, bestOf]|0, g: game clock in s|0, id, at }; returns the clean card or null. Names and URLs that are not
   // valid become "" (the stock name shows), a bad score 0. A card with a match id may have no accounts (the
   // editor wrote it for that id).
   function cleanCard(c) {
     if (!c || typeof c !== "object") return null;
-    var taken = {};
+    var taken = Object.create(null);
     var a = accountList(c.a, taken);
     var b = accountList(c.b, taken);
     var matchId = typeof c.id === "string" && /^\d{1,12}$/.test(c.id) ? c.id : "";
@@ -112,6 +112,7 @@
       a: a, b: b, t: t, r: r, w: c.w === 1 || c.w === 2 ? c.w : 0, s: series(c.s), id: matchId,
       at: typeof c.at === "number" && c.at % 1 === 0 && c.at >= 0 && c.at < 4e9 ? c.at : 0
     };
+    if (typeof c.g === "number" && c.g % 1 === 0 && c.g > 0 && c.g < 36000) card.g = c.g;
     return JSON.stringify(card).length <= MAX_CARD ? card : null;
   }
   // [amber wins, sapphire wins, bestOf]: bestOf 1, 3, 5 or 7 and wins up to what it needs, else 0.
@@ -139,8 +140,9 @@
         var now = nowSeconds();
         for (var i = 0; i < data.m.length; i++) {
           var m = data.m[i];
+          if (!m || !m.t) continue; // one damaged entry costs only itself
           var t0 = data.T[m.t[0]], t1 = data.T[m.t[1]], org = m.o >= 0 ? data.T[m.o] : null;
-          var card = cleanCard({ a: m.a, b: m.b, t: [t0, t1], r: org ? [org[0], org[2]] : 0, w: m.w, s: m.s, id: m.id || "", at: m.at });
+          var card = cleanCard({ a: m.a, b: m.b, t: [t0, t1], r: org ? [org[0], org[2]] : 0, w: m.w, s: m.s, g: m.g, id: m.id || "", at: m.at });
           if (card && now - card.at <= CARD_TTL) cards.push(card);
         }
         cards.n = data.m.length;
@@ -154,12 +156,12 @@
   // The cards as load() gives them; an expired (or unreadable) card is deleted from the key now.
   function prune() {
     var cards = load();
-    if (cards.n !== cards.length) save(cards);
+    if (cards.n !== cards.length) try { save(cards); } catch (error) { /* a full disk still answers */ }
     return cards;
   }
   function pack(cards) {
     var T = [];
-    var seen = {};
+    var seen = Object.create(null);
     function team(e) {
       var key = JSON.stringify(e);
       if (seen[key] === undefined) { seen[key] = T.length; T.push(e); }
@@ -168,6 +170,7 @@
     var m = cards.map(function (c) {
       var entry = { a: c.a, b: c.b, t: [team(c.t[0]), team(c.t[1])], o: c.r ? team([c.r[0], "", c.r[1]]) : -1, w: c.w, at: c.at };
       if (c.s) entry.s = c.s;
+      if (c.g) entry.g = c.g;
       if (c.id) entry.id = c.id;
       return entry;
     });
@@ -175,7 +178,7 @@
   }
   // The newest cards win: the oldest go first when the key would pass its cap; teams no card uses are not stored.
   function save(cards) {
-    var list = cards.slice();
+    var list = cards.slice().sort(function (x, y) { return x.at - y.at; });
     var out = pack(list);
     while (out.length > MAX_MATCHES && list.length > 1) { list.shift(); out = pack(list); }
     if (out.length > MAX_MATCHES) throw new Error("too_long");
@@ -183,7 +186,7 @@
     return { n: list.length, len: out.length };
   }
   function sameRoster(a, b) {
-    var wanted = {};
+    var wanted = Object.create(null);
     for (var i = 0; i < a.a.length; i++) wanted[a.a[i]] = true;
     for (var j = 0; j < a.b.length; j++) wanted[a.b[j]] = true;
     return overlap(b, wanted) >= MATCH_MIN;
@@ -200,11 +203,18 @@
     if (same(card, old)) return true;
     return !!card.id && !old.id && old.at <= card.at && sameRoster(card, old);
   }
+  // A card that comes too late: a newer one of its match is stored, or its own copy with the match id. A stored
+  // time in the future is a wrong PC clock and holds nothing back.
+  function late(card, old, now) {
+    if (old.at > now) return false;
+    if (same(card, old)) return old.at > card.at;
+    return !card.id && !!old.id && old.at >= card.at && sameRoster(card, old);
+  }
 
   // --- the learned registry (suggestions only) ----------------------------------------------------------
   var REGISTRY_MEMBERS = 12;
   function registry(cards) {
-    var teams = {};
+    var teams = Object.create(null);
     var ordered = cards.slice().sort(function (x, y) { return x.at - y.at; });
     for (var i = 0; i < ordered.length; i++) {
       var c = ordered[i];
@@ -252,6 +262,18 @@
     }
   }
 
+  // The setup record, or v1's (read only; the next save writes the v2 key) while there is none.
+  function storedRecord() {
+    var value = localStorage.getItem(KEY_STATE);
+    if (value !== null) return { value: value, fromV1: 0 };
+    value = localStorage.getItem(KEY_V1);
+    return validRecord(value) ? { value: value, fromV1: 1 } : null;
+  }
+
+  // The record being read in pieces. A piece request says only where it starts, so the first piece fixes the
+  // record: a save from another view meanwhile must not mix into it.
+  var reading = null;
+
   function handle() {
     var request = null;
     try {
@@ -263,16 +285,11 @@
         return;
       }
       if (request.o === "r") {
-        var value = localStorage.getItem(KEY_STATE);
-        var fromV1 = 0;
-        if (value === null) {
-          var old = localStorage.getItem(KEY_V1); // v1's record, read only; the next save writes the v2 key
-          if (validRecord(old)) { value = old; fromV1 = 1; }
-        }
-        if (value === null) { reply({ i: id, o: "r", ok: true, x: 0 }); return; }
         var start = request.s === undefined ? 0 : request.s;
-        if (typeof start !== "number" || start % 1 !== 0 || start < 0 || start > value.length) throw new Error("range");
-        reply(piece({ i: id, o: "r", ok: true, x: 1, f: fromV1 }, value, start));
+        if (!start || !reading) reading = storedRecord();
+        if (!reading) { reply({ i: id, o: "r", ok: true, x: 0 }); return; }
+        if (typeof start !== "number" || start % 1 !== 0 || start < 0 || start > reading.value.length) throw new Error("range");
+        reply(piece({ i: id, o: "r", ok: true, x: 1, f: reading.fromV1 }, reading.value, start));
         return;
       }
       if (request.o === "w") {
@@ -286,14 +303,18 @@
         if (!card) throw new Error("card");
         if (!card.at) card.at = nowSeconds();
         // Read, merge and write in this one handler: two panels asking at once cannot lose each other.
-        var cards = load().filter(function (old) { return !superseded(card, old); });
-        if (nowSeconds() - card.at <= CARD_TTL) cards.push(card); // an expired card is not stored
+        var now = nowSeconds();
+        var cards = load();
+        if (!cards.some(function (old) { return late(card, old, now); })) {
+          cards = cards.filter(function (old) { return !superseded(card, old); });
+          if (now - card.at <= CARD_TTL) cards.push(card); // an expired card is not stored
+        }
         var done = save(cards);
         reply({ i: id, o: "u", ok: true, n: done.n, len: done.len });
         return;
       }
       if (request.o === "q") {
-        var wanted = {};
+        var wanted = Object.create(null);
         var ids = Array.isArray(request.a) ? request.a : [];
         if (ids.length > 12) throw new Error("ids");
         for (var q = 0; q < ids.length; q++) { var n = account(ids[q]); if (n) wanted[n] = true; }
