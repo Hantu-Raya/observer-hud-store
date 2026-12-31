@@ -4,7 +4,7 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-i6DNQOg+NzeKdt6MfSX8wyDRWXjWor99fxsaerpMTeE=' 'sha256-KPClrR1LE0mmuAR1LB7BwivW1NZFwhwg3OjrQpTvbac=' 'sha256-/V+2IKgVyLUwNIO0hdWxSQ5QEFFbLHpQpTaazGmwYAQ=' 'sha256-gVDoBfIscXWVCYmuQhCtMbuSLbPkiRnyfWX/idVohQ0=' 'sha256-A6NNVfkNiR2FnP67/wq4bzpbixAQZX75nXq7dVlZEH4=' 'sha256-RTlgshQ4jsiDBgBRXnhxHIg4vEcb67O+GepfvcrxLtU=' 'sha256-LVnWLnRTNa8VcG8Bb+SWVtD97X5YTP3jEZLLWtl+HM4=' 'sha256-ANTuveBig8pjSBHrYYSLwx2KZpwFyY8QCm6RHxZiY7k=' 'sha256-rqgXx5HOfarLpfd+mLozLW9/4+L757mZDllMGjIxft4=' 'sha256-UFSn5jwx/NLq6OkPXM6KG6xOOpCcTUlK03mpF9bgJf0=' 'sha256-YOkzlDlC3DqtcST4DGlW52Ti9jRmbddhV84m/4khUdc=' 'sha256-kCXhnQjZHiIzTJuQB1GayIZqxd1CZ4Cc9MicNzFlUWs=' 'sha256-EnM5Z3WkH3G1CFbooAWLdZllsCQOVbhtYw42V7Mu0Yk=' 'sha256-25vqKrrJv+EWQH0H0I9u4+XuDx5Y5u7cZ4rv7Xw2BQ4='; style-src 'sha256-oYTPSwfawkDjolSm/B5McTbx/AD3IZBu75b2brlfbbQ=' 'sha256-KN6V2YnntOh5dGZg7vxpK3PbhUHihNr1TThtf3CagYI=' 'sha256-LO+3b8X42TRe+i0KI9MhZYIdwVOrEVMp/TJPqJz3BZo=' 'sha256-qedq4EIKqRijaS91ngFObjmU+zDj8Dx0S7D5izVbFTM=' 'sha256-4u1WN1RCvUu98m/kcEgKOlEEASz/CPPtdcKo12++sGs='; font-src data:; connect-src wss: ws://127.0.0.1:47813; img-src data:; base-uri 'none'; form-action 'none'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-i6DNQOg+NzeKdt6MfSX8wyDRWXjWor99fxsaerpMTeE=' 'sha256-KPClrR1LE0mmuAR1LB7BwivW1NZFwhwg3OjrQpTvbac=' 'sha256-/V+2IKgVyLUwNIO0hdWxSQ5QEFFbLHpQpTaazGmwYAQ=' 'sha256-gVDoBfIscXWVCYmuQhCtMbuSLbPkiRnyfWX/idVohQ0=' 'sha256-A6NNVfkNiR2FnP67/wq4bzpbixAQZX75nXq7dVlZEH4=' 'sha256-RTlgshQ4jsiDBgBRXnhxHIg4vEcb67O+GepfvcrxLtU=' 'sha256-LVnWLnRTNa8VcG8Bb+SWVtD97X5YTP3jEZLLWtl+HM4=' 'sha256-ANTuveBig8pjSBHrYYSLwx2KZpwFyY8QCm6RHxZiY7k=' 'sha256-rqgXx5HOfarLpfd+mLozLW9/4+L757mZDllMGjIxft4=' 'sha256-UFSn5jwx/NLq6OkPXM6KG6xOOpCcTUlK03mpF9bgJf0=' 'sha256-YOkzlDlC3DqtcST4DGlW52Ti9jRmbddhV84m/4khUdc=' 'sha256-kCXhnQjZHiIzTJuQB1GayIZqxd1CZ4Cc9MicNzFlUWs=' 'sha256-EnM5Z3WkH3G1CFbooAWLdZllsCQOVbhtYw42V7Mu0Yk=' 'sha256-HrEkU7/GpNKQU8E/IWvojkvcF+5PG1fIUy1PJdvc+uM='; style-src 'sha256-oYTPSwfawkDjolSm/B5McTbx/AD3IZBu75b2brlfbbQ=' 'sha256-KN6V2YnntOh5dGZg7vxpK3PbhUHihNr1TThtf3CagYI=' 'sha256-LO+3b8X42TRe+i0KI9MhZYIdwVOrEVMp/TJPqJz3BZo=' 'sha256-qedq4EIKqRijaS91ngFObjmU+zDj8Dx0S7D5izVbFTM=' 'sha256-4u1WN1RCvUu98m/kcEgKOlEEASz/CPPtdcKo12++sGs='; font-src data:; connect-src wss: ws://127.0.0.1:47813; img-src data:; base-uri 'none'; form-action 'none'">
 <meta name="robots" content="noindex">
 <meta name="referrer" content="no-referrer">
 <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -3803,6 +3803,7 @@ function onConfirm() {
 
 // "Cancel" at that question: an approved web app goes back to the relay it had, any other to the code form.
 function onCancel() {
+  startOver = false;
   moved = null;
   history.replaceState(history.state, "", location.pathname + location.search);
   enter(confirmHost.textContent);
