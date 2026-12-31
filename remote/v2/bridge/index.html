@@ -1,0 +1,1627 @@
+<!doctype html>
+<!-- Observer HUD remote bridge, the hidden page inside the game: title <-> channel <-> fragment. See CONTRACT.md. -->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-tVZHTllRlo+TWSld2WXdG3hTZd2Ha9aUqquYwAMYb0s=' 'sha256-KPClrR1LE0mmuAR1LB7BwivW1NZFwhwg3OjrQpTvbac=' 'sha256-/V+2IKgVyLUwNIO0hdWxSQ5QEFFbLHpQpTaazGmwYAQ=' 'sha256-DU92fePvZbSpdnRzYJ28Ops2pl74JGpvsBDRhid7WRg=' 'sha256-BaT3MDHUIaYR6M429uVaAo297Ncf+gkLFVFJrNpDfBY=' 'sha256-18MnOBb9qYB6fqkCV5U6V7dB4hCS4lrNpPiZN3jdwmg='; connect-src wss: ws://127.0.0.1:47813; img-src data:; base-uri 'none'; form-action 'none'">
+<meta name="robots" content="noindex">
+<meta name="referrer" content="no-referrer">
+<title>Observer HUD bridge</title>
+<link rel="icon" href="data:,">
+</head>
+<body>
+<p id="status">bridge starting</p>
+<script>
+// The sealed channel between the bridge ("game") and web apps, through a relay that is not trusted (CONTRACT.md sections 2 and 3).
+// Here: the code, one socket in one room, and the two kinds of frame. handshake.js, identity.js, channel-game.js and channel-page.js.
+(() => {
+  "use strict";
+
+  const TIMING = {
+    pingMs: 25000,
+    pongMs: 10000,
+    retryMinMs: 500,
+    retryMaxMs: 15000,
+    jitter: 0.3,
+    replacedMs: 30000,
+    fullMs: 30000,
+    helloMs: 1000,       // a web app says hello at most this often in one room
+    rehelloMs: 10000,    // and again when the game is there and no handshake came of it
+    fallbackMs: 2500,    // an approved web app without its game also asks in the code's room
+    handshakeMs: 10000,
+    probeMs: 5000,       // a web app that does not answer when the relay counts fewer is dropped
+    askMs: 120000,       // the question in the game
+    passMs: 60000,
+    showMs: 300000,      // the code's room after Show code
+    ratePerSecond: 35,   // under the relay's 40 a second with bursts of 80, so that a socket is never closed for it
+    burst: 60
+  };
+  const REPLACED = 4001;
+  const FULL = 4003;
+  const OPEN = 1;
+  const MAX_FRAME = 64 * 1024; // the relay closes a socket that sends a longer one
+  const NONCE = 12;
+  const TAG = 16;
+  const CODE_ALPHABET = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"; // Crockford Base32: no I, L, O or U
+  const CODE_SHAPE = /^[0-9A-HJKMNP-TV-Z]{16}$/;
+
+  const encoder = new TextEncoder();
+  const decoder = new TextDecoder();
+
+  const random = (length) => crypto.getRandomValues(new Uint8Array(length));
+  const toHex = (bytes) => Array.from(bytes, (byte) => byte.toString(16).padStart(2, "0")).join("");
+  const clock = () => (typeof performance === "undefined" ? Date.now() : performance.now());
+
+  function toBase64(bytes) {
+    let text = "";
+    for (let at = 0; at < bytes.length; at += 0x8000) text += String.fromCharCode(...bytes.subarray(at, at + 0x8000));
+    return btoa(text).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+  }
+  const fromBase64 = (text) => Uint8Array.from(atob(text.replace(/-/g, "+").replace(/_/g, "/")), (c) => c.charCodeAt(0));
+
+  // The pairing code, 80 random bits: five of each byte.
+  const newSecret = () => Array.from(random(16), (byte) => CODE_ALPHABET[byte & 31]).join("");
+  const isSecret = (text) => typeof text === "string" && CODE_SHAPE.test(text);
+
+  // The code in what a person typed or pasted, also with the web app's address `page` before it; "" when it is none.
+  function readCode(text, page) {
+    if (typeof text !== "string") return "";
+    let typed = text.trim();
+    const hash = typed.indexOf("#");
+    if (hash >= 0) {
+      const address = typed.slice(0, hash);
+      if (!page || (address !== page && address !== page.replace(/^https?:\/\//, ""))) return "";
+      typed = typed.slice(hash + 1);
+    }
+    typed = typed.replace(/[\s\p{Pd}]/gu, "");
+    if (!/^[0-9a-z]{16}$/i.test(typed)) return ""; // before upper case, which turns some other letters into these
+    const code = typed.toUpperCase().replace(/O/g, "0").replace(/[IL]/g, "1");
+    return isSecret(code) ? code : "";
+  }
+
+  // The one relay without TLS: the script on this computer.
+  const LOCAL_HOST = "127.0.0.1:47813";
+
+  // The socket address of a relay written as "host[:port]", or as a wss or https address with nothing after the host; null when it is none.
+  function readRelay(text) {
+    const written = typeof text === "string" && /^(?:(wss?|https):\/\/)?([^\s/\\?#@]+)\/?$/i.exec(text.trim());
+    if (!written) return null;
+    let host;
+    try {
+      ({ host } = new URL(`https://${written[2]}`));
+    } catch (e) {
+      return null;
+    }
+    if (host === LOCAL_HOST) return `ws://${host}`;
+    return written[1] && written[1].toLowerCase() === "ws" ? null : `wss://${host}`;
+  }
+
+  // "CODE@host", also as a whole address of the web app `page`: the code, and its relay ("" for the built-in one, null when refused).
+  function readPairing(text, page) {
+    const written = typeof text === "string" ? text.trim() : "";
+    const at = written.indexOf("@");
+    if (at < 0) return { code: readCode(written, page), relay: "" };
+    return { code: readCode(written.slice(0, at), page), relay: readRelay(written.slice(at + 1)) };
+  }
+
+  function parse(text) {
+    try {
+      return JSON.parse(text);
+    } catch (e) {
+      return null;
+    }
+  }
+
+  /* ---------- frames ---------- */
+
+  const context = (room, sender, extra) => encoder.encode(`oh-remote/v2|${room}|${sender}${extra}`);
+
+  // A handshake frame: "1." + base64url(random nonce + ciphertext), sealed with the room's key of the sender.
+  async function sealRoom(key, room, sender, message) {
+    const nonce = random(NONCE);
+    const cipher = { name: "AES-GCM", iv: nonce, additionalData: context(room, sender, "") };
+    const sealed = new Uint8Array(await crypto.subtle.encrypt(cipher, key, encoder.encode(JSON.stringify(message))));
+    const bytes = new Uint8Array(NONCE + sealed.length);
+    bytes.set(nonce);
+    bytes.set(sealed, NONCE);
+    return `1.${toBase64(bytes)}`;
+  }
+
+  // null for anything the other side did not seal for this room.
+  async function openRoom(key, room, sender, frame) {
+    if (frame.length > MAX_FRAME || !frame.startsWith("1.")) return null;
+    try {
+      const bytes = fromBase64(frame.slice(2));
+      if (bytes.length <= NONCE + TAG) return null;
+      const cipher = { name: "AES-GCM", iv: bytes.subarray(0, NONCE), additionalData: context(room, sender, "") };
+      const message = JSON.parse(decoder.decode(await crypto.subtle.decrypt(cipher, key, bytes.subarray(NONCE))));
+      return message && typeof message === "object" ? message : null;
+    } catch (e) {
+      return null;
+    }
+  }
+
+  // A session frame: "1.<web app's session>.<count>.<ciphertext>". The count is the nonce: each direction has its own key.
+  const countNonce = (n) => {
+    const nonce = new Uint8Array(NONCE);
+    new DataView(nonce.buffer).setBigUint64(4, BigInt(n));
+    return nonce;
+  };
+  const SESSION_FRAME = /^1\.([0-9a-f]{16})\.([1-9][0-9]{0,14})\.([A-Za-z0-9_-]+)$/;
+
+  function readSession(frame) {
+    if (frame.length > MAX_FRAME) return null;
+    const found = SESSION_FRAME.exec(frame);
+    return found && { sid: found[1], n: Number(found[2]), data: found[3] };
+  }
+
+  async function sealSession(key, room, sender, sid, n, message) {
+    const cipher = { name: "AES-GCM", iv: countNonce(n), additionalData: context(room, sender, `|${sid}|${n}`) };
+    const sealed = new Uint8Array(await crypto.subtle.encrypt(cipher, key, encoder.encode(JSON.stringify(message))));
+    const frame = `1.${sid}.${n}.${toBase64(sealed)}`;
+    if (frame.length > MAX_FRAME) throw new Error("too long");
+    return frame;
+  }
+
+  async function openSession(key, room, sender, { sid, n, data }) {
+    try {
+      const cipher = { name: "AES-GCM", iv: countNonce(n), additionalData: context(room, sender, `|${sid}|${n}`) };
+      const message = JSON.parse(decoder.decode(await crypto.subtle.decrypt(cipher, key, fromBase64(data))));
+      return message && typeof message === "object" ? message : null;
+    } catch (e) {
+      return null;
+    }
+  }
+
+  /* ---------- one socket in one room ---------- */
+
+  const isPeers = (hint) =>
+    Boolean(hint) && hint.r === "peers" && (hint.game === 0 || hint.game === 1) && Number.isInteger(hint.pages) && hint.pages >= 0;
+
+  // Pinged, reconnected with a growing wait, held back after 4001 and 4003. Frames are taken and sealed in order. `counts` is
+  // shared by a channel's links. `paced` keeps under the relay's rate; a queued frame with the same `key` is replaced.
+  function link({ url, counts, paced, onOpen, onFrame, onPeers, onDown }) {
+    let conn = null; // the current socket, with everything that dies with it
+    let closed = false;
+    let retryTimer = 0;
+    let retryMs = TIMING.retryMinMs;
+    let held = false; // waiting out 4001 or 4003
+    let inbox = Promise.resolve();
+    let tokens = TIMING.burst;
+    let filledAt = clock();
+
+    const open = (c) => c === conn && c.socket !== null && c.socket.readyState === OPEN;
+
+    function drop() {
+      const c = conn;
+      if (!c) return;
+      conn = null;
+      clearTimeout(c.opening);
+      clearTimeout(c.pong);
+      clearInterval(c.ping);
+      try {
+        if (c.socket) c.socket.close(1000);
+      } catch (e) {}
+    }
+
+    function lost(code) {
+      drop();
+      if (closed) return;
+      held = code === REPLACED || code === FULL;
+      const wait = code === REPLACED ? TIMING.replacedMs : code === FULL ? TIMING.fullMs : retryMs;
+      if (!held) retryMs = Math.min(retryMs * 2, TIMING.retryMaxMs);
+      retryTimer = setTimeout(connect, wait * (1 + Math.random() * TIMING.jitter));
+      onDown(code === FULL ? "full" : "relay");
+    }
+
+    function ping(c) {
+      if (!open(c) || c.pong) return;
+      c.socket.send("ping");
+      // not waiting for onclose: a dead socket takes minutes to report it
+      c.pong = setTimeout(() => {
+        if (c === conn) lost(0);
+      }, TIMING.pongMs);
+    }
+
+    async function take(c, data) {
+      if (c !== conn || closed) return;
+      if (typeof data === "string" && data.startsWith("{")) {
+        const hint = parse(data);
+        if (isPeers(hint)) onPeers(hint);
+        else counts.refused++;
+      } else if (typeof data === "string") await onFrame(data);
+      else counts.refused++;
+    }
+
+    function connect() {
+      clearTimeout(retryTimer);
+      held = false;
+      if (closed) return;
+      const c = { socket: null, opening: 0, ping: 0, pong: 0, queue: [], pumping: false };
+      conn = c;
+      try {
+        c.socket = new WebSocket(url);
+      } catch (e) {
+        lost(0);
+        return;
+      }
+      c.opening = setTimeout(() => {
+        if (c === conn) lost(0);
+      }, TIMING.pongMs);
+      c.socket.onopen = () => {
+        if (c !== conn) return;
+        clearTimeout(c.opening);
+        counts.connects++;
+        retryMs = TIMING.retryMinMs;
+        c.ping = setInterval(() => ping(c), TIMING.pingMs);
+        onOpen();
+      };
+      c.socket.onmessage = (event) => {
+        if (c !== conn) return;
+        if (event.data !== "pong") {
+          inbox = inbox.then(() => take(c, event.data)).catch(() => {});
+          return;
+        }
+        clearTimeout(c.pong);
+        c.pong = 0;
+        counts.lastPong = Date.now();
+      };
+      c.socket.onclose = (event) => {
+        if (c === conn) lost(event.code);
+      };
+      c.socket.onerror = () => {}; // onclose follows
+    }
+
+    // Waits for the relay's rate to allow one more frame.
+    function spend() {
+      const now = clock();
+      tokens = Math.min(TIMING.burst, tokens + ((now - filledAt) / 1000) * TIMING.ratePerSecond);
+      filledAt = now;
+      if (tokens < 1) return new Promise((done) => setTimeout(done, (1000 * (1 - tokens)) / TIMING.ratePerSecond)).then(spend);
+      tokens--;
+      return Promise.resolve();
+    }
+
+    async function pump(c) {
+      if (c.pumping) return;
+      c.pumping = true;
+      while (c.queue.length && open(c)) {
+        if (paced) await spend();
+        const item = c.queue.shift();
+        try {
+          const frame = await item.make();
+          if (open(c)) {
+            c.socket.send(frame);
+            counts.sent++;
+          }
+        } catch (e) {} // one failed send must not stop the ones after it
+      }
+      c.pumping = false;
+      if (closed && open(c)) drop();
+    }
+
+    // false when there is no connection. `make` gives the frame when its turn comes.
+    function send(make, key) {
+      const c = conn;
+      if (closed || !c || !open(c)) return false;
+      const same = key && c.queue.find((item) => item.key === key);
+      if (same) same.make = make;
+      else c.queue.push({ make, key });
+      pump(c);
+      return true;
+    }
+
+    function online() {
+      if (closed || held) return;
+      if (conn) {
+        ping(conn);
+        return;
+      }
+      retryMs = TIMING.retryMinMs;
+      connect();
+    }
+
+    const listens = typeof addEventListener === "function";
+    if (listens) addEventListener("online", online);
+    connect();
+
+    return {
+      send,
+      check() {
+        if (conn) ping(conn);
+      },
+      // What is queued still goes out.
+      close() {
+        if (closed) return;
+        closed = true;
+        clearTimeout(retryTimer);
+        if (listens) removeEventListener("online", online);
+        if (!conn || !conn.pumping) drop();
+      },
+      get open() {
+        return Boolean(conn && open(conn));
+      }
+    };
+  }
+
+  const address = (relay, room, role) => `${relay.replace(/\/+$/, "")}/v1/r/${room}?role=${role}`;
+
+  // What an option's callback throws is its own fault; nothing of the message is shown, it could quote a secret.
+  function emitter(options, closed) {
+    return (name, ...values) => {
+      if (closed() || !options[name]) return;
+      try {
+        options[name](...values);
+      } catch (e) {
+        console.warn(`RemoteChannel: ${name} failed (${e && e.name})`);
+      }
+    };
+  }
+
+  const roles = {};
+
+  // `role` "game" (the bridge) or "page" (a web app); channel-game.js and channel-page.js say what each takes and returns.
+  function create(options) {
+    const { role, secret } = options;
+    if (!roles[role]) throw new Error("RemoteChannel: bad role");
+    if (role === "game" ? !isSecret(secret) : secret && !isSecret(secret)) throw new Error("RemoteChannel: bad secret");
+    return roles[role](options);
+  }
+
+  const internal = Object.freeze({
+    TIMING, roles, random, toHex, toBase64, fromBase64, clock, address, emitter, link, sealRoom, openRoom, readSession, sealSession, openSession
+  });
+  globalThis.RemoteChannel = Object.freeze({ create, newSecret, isSecret, readCode, readRelay, readPairing, internal });
+})();
+</script>
+<script>
+// The crypto of the channel: a room's keys, the transcript, the session keys and what proves each side. All of it is Web
+// Crypto's (CONTRACT.md sections 2 and 3). Loaded after channel.js, the same file in both pages.
+(() => {
+  "use strict";
+
+  const { random, toHex, toBase64, fromBase64 } = RemoteChannel.internal;
+  const LABEL = "oh-remote/v2";
+  const STRETCH_ITERATIONS = 1000000; // PBKDF2 steps for the code, and so for every guess at it
+  const P256 = { name: "ECDSA", namedCurve: "P-256" };
+  const SIGN = { name: "ECDSA", hash: "SHA-256" };
+  const ECDH = { name: "ECDH", namedCurve: "P-256" };
+  // Two words of these name one handshake: 16 bits. Short, plain and no two alike in sound.
+  const WORDS = ("acorn actor album alarm alley amber angel ankle apple april apron arrow atlas attic award bacon badge bagel baker "
+    + "banjo barn basil basin beach beard berry bike birch bird blade board boat bonus book boot bottle bowl brain branch bread "
+    + "brick bridge broom brush bucket buddy bugle bulb bunny butter button cabin cactus camel camera candle candy canoe canyon "
+    + "carpet carrot castle cattle cedar cello chain chair chalk charm cheese cherry chess chicken chimney circle city clam clay "
+    + "cliff clock cloud clover coach coast cobra cocoa coffee coin comet compass copper coral corner cotton cousin crab crane "
+    + "crayon cream creek cricket crown crystal cube cupboard curtain cushion daisy dancer deer desert diamond diner dock doctor "
+    + "dolphin donkey door dove dragon drawer dream drum duck eagle earth easel echo eel elbow elephant engine envelope falcon "
+    + "farm feather fence fern ferry fiddle field fig finger fire fish flag flame flask flower flute fog forest fork fossil fox "
+    + "frog fruit garden garlic gate gecko giant ginger giraffe glacier glass globe glove goat gold goose grape grass gravel "
+    + "guitar hammer harbor harp hat hawk hazel heart hedge helmet herb hill hippo honey hood hook horn horse hotel house igloo "
+    + "island ivory ivy jacket jaguar jelly jewel jigsaw jockey judge juice jungle kayak kettle key kite kitten koala ladder "
+    + "lake lamp lantern leaf lemon leopard letter lily lime linen lion lizard lobster locket magnet mango maple marble market "
+    + "meadow melon mirror mitten monkey moon moose mosaic mountain muffin museum needle nest nickel noodle notebook nutmeg "
+    + "oasis olive onion otter owl oyster").split(" ");
+
+  const encoder = new TextEncoder();
+  const digest = async (bytes) => new Uint8Array(await crypto.subtle.digest("SHA-256", bytes));
+
+  // Each field with its length before it: no two lists of fields give the same bytes.
+  function encode(fields) {
+    const parts = fields.map((field) => (field instanceof Uint8Array ? field : encoder.encode(String(field))));
+    const out = new Uint8Array(parts.reduce((sum, part) => sum + 4 + part.length, 0));
+    const view = new DataView(out.buffer);
+    let at = 0;
+    for (const part of parts) {
+      view.setUint32(at, part.length);
+      out.set(part, at + 4);
+      at += 4 + part.length;
+    }
+    return out;
+  }
+
+  const hkdf = (info, salt = new Uint8Array(0)) => ({ name: "HKDF", hash: "SHA-256", salt, info });
+  const gcm = { name: "AES-GCM", length: 256 };
+
+  // A room of 256 secret bits: its name, the only thing the relay learns, and one handshake key for each sending side.
+  async function roomOf(bits) {
+    const material = await crypto.subtle.importKey("raw", bits, "HKDF", false, ["deriveBits", "deriveKey"]);
+    const room = toHex(new Uint8Array(await crypto.subtle.deriveBits(hkdf(encoder.encode(`${LABEL}/room`)), material, 128)));
+    const key = (side) => crypto.subtle.deriveKey(hkdf(encoder.encode(`${LABEL}/key/${side}`)), material, gcm, false, ["encrypt", "decrypt"]);
+    const [game, page] = await Promise.all([key("game"), key("page")]);
+    return { room, game, page, material };
+  }
+
+  // The code's room, with `salt`: the code's key material in every session key, also in the second room.
+  async function codeRoom(code) {
+    const secret = await crypto.subtle.importKey("raw", encoder.encode(code), "PBKDF2", false, ["deriveBits"]);
+    const stretch = { name: "PBKDF2", hash: "SHA-256", salt: encoder.encode(LABEL), iterations: STRETCH_ITERATIONS };
+    const bits = await crypto.subtle.deriveBits(stretch, secret, 256);
+    const { material, ...room } = await roomOf(bits);
+    const salt = new Uint8Array(await crypto.subtle.deriveBits(hkdf(encoder.encode(`${LABEL}/salt`)), material, 256));
+    return { ...room, salt };
+  }
+
+  // The second room, of a secret the game hands to the web apps it approved.
+  async function secretRoom(secret) {
+    const { material, ...room } = await roomOf(fromBase64(secret));
+    return room;
+  }
+
+  const newSecret = () => toBase64(random(16));
+  const isSecretText = (text) => typeof text === "string" && /^[A-Za-z0-9_-]{22}$/.test(text);
+  const tag = async (code) => toHex((await digest(encoder.encode(`${LABEL}/tag|${code}`))).subarray(0, 16));
+  const idOf = async (pub) => toHex((await digest(fromBase64(pub))).subarray(0, 8));
+
+  async function ephemeral() {
+    const pair = await crypto.subtle.generateKey(ECDH, false, ["deriveBits"]);
+    return { privateKey: pair.privateKey, pub: toBase64(new Uint8Array(await crypto.subtle.exportKey("raw", pair.publicKey))) };
+  }
+
+  const commitment = async (pub) => toBase64(await digest(fromBase64(pub)));
+
+  // All four messages, the room and the version, each field with its length.
+  const transcript = (room, hello, commit, key, reveal) => digest(encode([LABEL, room,
+    "hello", hello.s, hello.k, hello.n, "commit", commit.s, commit.g, commit.c, commit.k, "key", key.s, key.e, "reveal", reveal.s, reveal.e]));
+
+  // One key for each direction, of the handshake's two fresh pairs and the code.
+  async function sessionKeys(privateKey, peer, salt, hash) {
+    const point = await crypto.subtle.importKey("raw", fromBase64(peer), ECDH, false, []);
+    const shared = await crypto.subtle.deriveBits({ name: "ECDH", public: point }, privateKey, 256);
+    const material = await crypto.subtle.importKey("raw", shared, "HKDF", false, ["deriveKey"]);
+    const key = (direction) => crypto.subtle.deriveKey(hkdf(encode([`${LABEL}/session/${direction}`, hash]), salt), material, gcm, false, ["encrypt", "decrypt"]);
+    const [toPage, toGame] = await Promise.all([key("game->page"), key("page->game")]);
+    return { toPage, toGame };
+  }
+
+  const proved = (role, hash) => encode([LABEL, "prove", role, hash]);
+
+  const sign = async (privateKey, hash, role) => toBase64(new Uint8Array(await crypto.subtle.sign(SIGN, privateKey, proved(role, hash))));
+
+  async function verify(pub, hash, role, signature) {
+    try {
+      const key = await crypto.subtle.importKey("raw", fromBase64(pub), P256, false, ["verify"]);
+      return await crypto.subtle.verify(SIGN, key, fromBase64(signature), proved(role, hash));
+    } catch (e) {
+      return false;
+    }
+  }
+
+  const macKey = (pass, use) => crypto.subtle.importKey("raw", fromBase64(pass), { name: "HMAC", hash: "SHA-256" }, false, [use]);
+  // The web app's is HMAC(pass, transcript); the game's answer names itself, so that neither can be sent back.
+  const macInput = (hash, role) => (role === "page" ? hash : encode([`${LABEL}/pass/game`, hash]));
+
+  const passMac = async (pass, hash, role) =>
+    toBase64(new Uint8Array(await crypto.subtle.sign("HMAC", await macKey(pass, "sign"), macInput(hash, role))));
+
+  async function checkPass(pass, hash, role, mac) {
+    if (!mac) return false;
+    try {
+      return await crypto.subtle.verify("HMAC", await macKey(pass, "verify"), fromBase64(mac), macInput(hash, role));
+    } catch (e) {
+      return false;
+    }
+  }
+
+  const words = (hash) => `${WORDS[hash[0]]} ${WORDS[hash[1]]}`;
+
+  // Two other pairs, with no word of `right`, and no word twice.
+  function decoys(right) {
+    const taken = new Set(right.split(" "));
+    const draw = () => {
+      let word = WORDS[random(1)[0]];
+      while (taken.has(word)) word = WORDS[random(1)[0]];
+      taken.add(word);
+      return word;
+    };
+    return [`${draw()} ${draw()}`, `${draw()} ${draw()}`];
+  }
+
+  globalThis.RemoteHandshake = Object.freeze({
+    codeRoom, secretRoom, newSecret, isSecretText, tag, idOf, ephemeral, commitment, transcript, sessionKeys, sign, verify, passMac, checkPass, words, decoys, WORDS
+  });
+})();
+</script>
+<script>
+// One identity for each browser and deployment: an ECDSA key pair whose private half no script can read, kept in IndexedDB
+// with what was approved. Without IndexedDB it lasts for this load only, and everything is asked again. CONTRACT.md section 3.
+(() => {
+  "use strict";
+
+  const { toBase64 } = RemoteChannel.internal;
+  const KV = "kv";
+  const opened = new Map(); // name|role -> promise: a page asks again after each hashchange
+
+  function database(name) {
+    return new Promise((done) => {
+      try {
+        const request = indexedDB.open(name, 1);
+        request.onupgradeneeded = () => request.result.createObjectStore(KV);
+        request.onsuccess = () => done(request.result);
+        request.onerror = () => done(null);
+        request.onblocked = () => done(null);
+      } catch (e) {
+        done(null);
+      }
+    });
+  }
+
+  // The storage of one deployment: get, add (false when the key is taken), put and remove (false when the storage refused).
+  // Writes are also kept here, so that a browser that refuses them still has them for this load; `lasting` is false when it
+  // has no storage at all.
+  async function storage(name) {
+    const db = typeof indexedDB === "object" ? await database(name) : null;
+    const kept = new Map();
+    // a write counts when its transaction is done, not when its request is
+    const call = (mode, run) => new Promise((done, fail) => {
+      const transaction = db.transaction(KV, mode);
+      const request = run(transaction.objectStore(KV));
+      transaction.oncomplete = () => done(request.result);
+      transaction.onerror = transaction.onabort = () => fail(request.error || transaction.error);
+    });
+    const written = async (run) => {
+      if (!db) return true;
+      try {
+        await call("readwrite", run);
+        return true;
+      } catch (e) {
+        return false;
+      }
+    };
+    return {
+      lasting: Boolean(db),
+      async get(key) {
+        if (db) {
+          try {
+            return await call("readonly", (store) => store.get(key));
+          } catch (e) {}
+        }
+        return kept.get(key);
+      },
+      async add(key, value) {
+        if (kept.has(key)) return false;
+        if (db) {
+          try {
+            await call("readwrite", (store) => store.add(value, key));
+          } catch (e) {
+            if (e && e.name === "ConstraintError") return false;
+          }
+        }
+        kept.set(key, value);
+        return true;
+      },
+      put(key, value) {
+        kept.set(key, value);
+        return written((store) => store.put(value, key));
+      },
+      remove(key) {
+        kept.delete(key);
+        return written((store) => store.delete(key));
+      }
+    };
+  }
+
+  const isPair = (pair) => Boolean(pair && pair.privateKey && pair.publicKey && pair.privateKey.extractable === false);
+
+  async function identityOf(store, key) {
+    let pair = await store.get(key);
+    if (!isPair(pair)) {
+      pair = await crypto.subtle.generateKey({ name: "ECDSA", namedCurve: "P-256" }, false, ["sign", "verify"]);
+      if (!(await store.add(key, pair))) {
+        const other = await store.get(key); // another tab made it first
+        if (isPair(other)) pair = other;
+        else await store.put(key, pair);
+      }
+    }
+    return { pub: toBase64(new Uint8Array(await crypto.subtle.exportKey("raw", pair.publicKey))), privateKey: pair.privateKey };
+  }
+
+  // `role` keeps the bridge's keys and records apart from a web app's on the same origin. `backend` is for the checks.
+  function open(name, role, backend) {
+    const id = `${name}|${role}`;
+    if (!backend && opened.has(id)) return opened.get(id);
+    const made = (async () => {
+      const store = backend || (await storage(name));
+      const { pub, privateKey } = await identityOf(store, `${role}/identity`);
+      return {
+        pub,
+        privateKey,
+        lasting: store.lasting !== false,
+        get: (key) => store.get(`${role}/${key}`),
+        set: (key, value) => store.put(`${role}/${key}`, value),
+        remove: (key) => store.remove(`${role}/${key}`)
+      };
+    })();
+    if (!backend) opened.set(id, made);
+    return made;
+  }
+
+  globalThis.RemoteIdentity = Object.freeze({ open });
+})();
+</script>
+<script>
+// The bridge's side of the channel, and the gate: nothing of a web app that is not approved reaches the game, and nothing
+// of the game's reaches it. CONTRACT.md section 3. Loaded after channel.js, handshake.js and identity.js.
+(() => {
+  "use strict";
+
+  const { TIMING, roles, random, toHex, toBase64, clock, address, emitter, link, sealRoom, openRoom, readSession, sealSession, openSession } = RemoteChannel.internal;
+  const H = RemoteHandshake;
+  const CODE = "code"; // the code's room; every other room is named by its secret
+  const KEPT_MAX = 8;
+  const ON_MAX = 4;
+  const HANDSHAKES = 5; // in the code's room for each press of Show code or Open web app
+  const PENDING_MAX = 16;
+  const PASSES_MAX = 4;
+  const SID = /^[0-9a-f]{16}$/;
+  const KEY = /^[A-Za-z0-9_-]{87}$/; // a P-256 public key, raw
+  const ANSWERS = ["preview", "pending"]; // of one web app, named by its `c`; a screen is for every web app
+
+  const isApp = (app) => Boolean(app && KEY.test(app.k) && SID.test(app.id) && typeof app.n === "string" && H.isSecretText(app.room));
+  const isState = (kept, tag) => Boolean(kept && kept.tag === tag && H.isSecretText(kept.secret) && Array.isArray(kept.apps) && kept.apps.every(isApp));
+  // A web app names itself: letters, digits and a few marks, short.
+  const nameOf = (text) => String(text).replace(/[^A-Za-z0-9 ._()-]/g, "").trim().slice(0, 40) || "Web app";
+
+  function game(options) {
+    const { relay, secret: code } = options;
+    const counts = { connects: 0, sent: 0, received: 0, refused: 0, lastPong: 0 };
+    const rooms = new Map(); // CODE or a secret -> {name, keys, link, pending, sessions, g, goneAt}
+    let closed = false;
+    let identity = null;
+    let codeKeys = null;
+    let state = null; // {tag, secret, apps: [{k, id, n, room}]}, kept
+    let passes = []; // [{value, until}]
+    let showUntil = 0;
+    let budget = 0;
+    let timer = 0;
+    let ask = null; // {id, session, right, timer}
+    let toldApps = "";
+    let arranging = Promise.resolve();
+    let leaving = []; // [{app, unsaved}]: removed and cut off, not yet saved as removed
+    const emit = emitter(options, () => closed);
+
+    // false when the storage refused it.
+    const save = () => (closed ? Promise.resolve(false) : identity.set("state", JSON.parse(JSON.stringify(state))));
+
+    async function load() {
+      identity = await RemoteIdentity.open(options.store, "bridge", options.backend);
+      codeKeys = await H.codeRoom(code);
+      const tag = await H.tag(code); // a new code drops what was approved for the old one
+      const kept = await identity.get("state");
+      state = isState(kept, tag) ? kept : { tag, secret: H.newSecret(), apps: [] };
+      if (closed) return;
+      if (state !== kept) await save();
+      await arrange();
+    }
+
+    /* ---------- the rooms ---------- */
+
+    const sessions = () => [...rooms.values()].flatMap((room) => [...room.sessions.values()]);
+    const on = () => sessions().filter((session) => session.up);
+    const current = () => state && rooms.get(state.secret);
+
+    function refill() {
+      budget = HANDSHAKES;
+      emit("onSpent", false);
+    }
+
+    function codeOpen() {
+      const now = clock();
+      passes = passes.filter((pass) => pass.until > now);
+      const room = rooms.get(CODE);
+      if (ask && ask.session.room.name === CODE) return true;
+      if (room && room.pending.size) return true;
+      return budget > 0 && (now < showUntil || passes.length > 0);
+    }
+
+    // The current second room, those an approved web app still holds, and the code's room while it is open.
+    function wanted() {
+      const names = new Set([state.secret, ...state.apps.map((app) => app.room)]);
+      if (codeOpen()) names.add(CODE);
+      return names;
+    }
+
+    async function joinMissing(names) {
+      for (const name of names) {
+        if (rooms.has(name)) continue;
+        const keys = name === CODE ? codeKeys : await H.secretRoom(name);
+        if (closed) return;
+        rooms.set(name, join(name, keys));
+      }
+    }
+
+    function arrange() {
+      arranging = arranging.then(async () => {
+        if (closed || !state) return;
+        const names = wanted();
+        for (const [name, room] of rooms) {
+          if (names.has(name)) continue;
+          rooms.delete(name);
+          leave(room);
+        }
+        await joinMissing(names);
+        schedule();
+        changed();
+      }).catch(() => {});
+      return arranging;
+    }
+
+    // The code's room is left when its time is over.
+    function schedule() {
+      clearTimeout(timer);
+      const now = clock();
+      const ends = [showUntil, ...passes.map((pass) => pass.until)].filter((end) => end > now);
+      if (ends.length) timer = setTimeout(arrange, Math.min(...ends) - now + 10);
+    }
+
+    function join(name, keys) {
+      const room = { name, keys, link: null, pending: new Map(), sessions: new Map(), g: "", goneAt: 0 };
+      room.link = link({
+        url: address(relay, keys.room, "game"), counts, paced: true,
+        onOpen: () => {
+          forget(room); // a new socket: its web apps say hello again
+          room.g = toHex(random(8));
+          say(room, { t: "here", g: room.g });
+          heard(room);
+        },
+        onFrame: (data) => take(room, data),
+        onPeers: (hint) => peers(room, hint),
+        onDown: () => {
+          forget(room);
+          heard(room);
+        }
+      });
+      return room;
+    }
+
+    function forget(room) {
+      for (const session of [...room.sessions.values()]) drop(session);
+      for (const hs of room.pending.values()) clearTimeout(hs.timer);
+      room.pending.clear();
+    }
+
+    function leave(room) {
+      forget(room);
+      room.link.close(); // what is queued still goes out
+    }
+
+    // The bridge is "connected" while its current second room is.
+    function heard(room) {
+      if (room === current()) emit("onChange");
+    }
+
+    function peers(room, hint) {
+      if (hint.pages === 0) forget(room);
+      else if (hint.pages < room.sessions.size) for (const session of room.sessions.values()) probe(session);
+      heard(room);
+    }
+
+    /* ---------- the wire ---------- */
+
+    const say = (room, message) => room.link.send(() => sealRoom(room.keys.game, room.keys.room, "game", message));
+
+    // `key` lets a newer message replace this one while it waits for the relay's rate.
+    function tell(session, message, key) {
+      const { room, sid, keys } = session;
+      return room.link.send(() => sealSession(keys.toPage, room.keys.room, "game", sid, ++session.sent, message), key);
+    }
+
+    // A frame of a session this side does not know: the web app starts over.
+    function gone(room, sid) {
+      if (clock() - room.goneAt < TIMING.helloMs) return;
+      room.goneAt = clock();
+      say(room, { t: "gone", s: sid });
+    }
+
+    async function take(room, data) {
+      const frame = readSession(data);
+      if (frame) return takeSession(room, frame);
+      const message = await openRoom(room.keys.page, room.keys.room, "page", data);
+      if (!message || !SID.test(message.s)) {
+        counts.refused++;
+        return;
+      }
+      counts.received++;
+      if (message.t === "hello") await hello(room, message);
+      else if (message.t === "key") await key(room, message);
+    }
+
+    async function takeSession(room, frame) {
+      const session = room.sessions.get(frame.sid);
+      if (session) {
+        const message = frame.n > session.last ? await openSession(session.keys.toGame, room.keys.room, "page", frame) : null;
+        if (!message || !room.sessions.has(frame.sid) || frame.n <= session.last) {
+          counts.refused++;
+          return;
+        }
+        session.last = frame.n;
+        counts.received++;
+        fromSession(session, message);
+        return;
+      }
+      const hs = room.pending.get(frame.sid);
+      if (!hs) {
+        counts.refused++;
+        gone(room, frame.sid);
+        return;
+      }
+      const message = hs.keys && frame.n === 1 ? await openSession(hs.keys.toGame, room.keys.room, "page", frame) : null;
+      if (!message || message.t !== "prove" || room.pending.get(frame.sid) !== hs) {
+        counts.refused++;
+        return;
+      }
+      room.pending.delete(frame.sid);
+      clearTimeout(hs.timer);
+      counts.received++;
+      await admit(room, hs, message);
+    }
+
+    /* ---------- the handshake ---------- */
+
+    // Each hello gets a new pair and commitment. In the code's room each one counts as one of the five of a press.
+    async function hello(room, message) {
+      if (!KEY.test(message.k) || typeof message.n !== "string" || message.n.length > 80) return;
+      if (room.pending.has(message.s) || room.sessions.has(message.s)) return;
+      if (room.name === CODE) {
+        if (budget <= 0) return;
+        if (--budget === 0) emit("onSpent", true); // nobody else can ask until the next press
+      }
+      if (room.pending.size >= PENDING_MAX) expire(room, room.pending.keys().next().value);
+      const eph = await H.ephemeral();
+      const commit = { t: "commit", s: message.s, g: room.g, c: await H.commitment(eph.pub), k: identity.pub };
+      const hs = { hello: message, commit, eph, keys: null, transcript: null, revealed: false, timer: 0 };
+      hs.timer = setTimeout(() => expire(room, message.s), TIMING.handshakeMs);
+      room.pending.set(message.s, hs);
+      say(room, commit);
+    }
+
+    function expire(room, sid) {
+      const hs = room.pending.get(sid);
+      if (!hs) return;
+      clearTimeout(hs.timer);
+      room.pending.delete(sid);
+      if (room.name === CODE) arrange();
+    }
+
+    // A pair is revealed once.
+    async function key(room, message) {
+      const hs = room.pending.get(message.s);
+      if (!hs || hs.revealed || typeof message.e !== "string" || !KEY.test(message.e)) return;
+      hs.revealed = true;
+      const reveal = { t: "reveal", s: message.s, e: hs.eph.pub };
+      try {
+        hs.transcript = await H.transcript(room.keys.room, hs.hello, hs.commit, message, reveal);
+        hs.keys = await H.sessionKeys(hs.eph.privateKey, message.e, codeKeys.salt, hs.transcript);
+      } catch (e) {
+        expire(room, message.s); // not a point of the curve
+        return;
+      }
+      say(room, reveal);
+    }
+
+    async function takePass(hash, mac) {
+      const now = clock();
+      for (const pass of passes) {
+        if (pass.until <= now || !(await H.checkPass(pass.value, hash, "page", mac))) continue;
+        passes = passes.filter((other) => other !== pass);
+        return pass.value;
+      }
+      return "";
+    }
+
+    // The web app has sent its proof: without a right one it is dropped and hears nothing.
+    async function admit(room, hs, message) {
+      if (!(await H.verify(hs.hello.k, hs.transcript, "page", message.sig))) {
+        counts.refused++;
+        arrange();
+        return;
+      }
+      const session = {
+        sid: hs.hello.s, room, keys: hs.keys, sent: 0, last: 1,
+        k: hs.hello.k, id: await H.idOf(hs.hello.k), name: nameOf(hs.hello.n), up: false, approved: false, c: "", probe: 0
+      };
+      const pass = room.name === CODE ? await takePass(hs.transcript, message.mac) : "";
+      const answer = { t: "prove", sig: await H.sign(identity.privateKey, hs.transcript, "game"), mac: pass ? await H.passMac(pass, hs.transcript, "game") : "" };
+      if (closed || rooms.get(room.name) !== room) return;
+      room.sessions.set(session.sid, session);
+      tell(session, answer);
+      decide(session, hs, pass !== "");
+    }
+
+    function decide(session, hs, passed) {
+      const app = state.apps.find((kept) => kept.k === session.k);
+      if (app) return grant(session, app);
+      if (passed) return approve(session);
+      if (session.room.name !== CODE) return refuse(session, "refused"); // removed: it has only an old room
+      if (ask && ask.session.k === session.k) drop(ask.session); // its own page, loaded again
+      if (ask) return refuse(session, "busy");
+      if (state.apps.length >= KEPT_MAX) return refuse(session, "full");
+      startAsk(session, hs);
+    }
+
+    function approve(session) {
+      if (state.apps.length >= KEPT_MAX) return refuse(session, "full");
+      const app = { k: session.k, id: session.id, n: session.name, room: state.secret };
+      leaving = leaving.filter((gone) => gone.app.k !== app.k);
+      state.apps.push(app);
+      grant(session, app);
+    }
+
+    // The web app is told the second room of now; it is up when this is the one it proved itself in.
+    function grant(session, app) {
+      const second = session.room.name !== CODE;
+      // counted as web apps, not sockets: a reloaded one's old socket is not dropped yet, and the relay holds 4 to a room
+      if (second && new Set(on().filter((other) => other.k !== session.k).map((other) => other.k)).size >= ON_MAX) return refuse(session, "full");
+      app.room = second ? session.room.name : state.secret;
+      app.n = session.name;
+      save();
+      session.approved = true;
+      session.up = session.room.name === state.secret;
+      tell(session, { t: "access", ok: "yes", room: state.secret });
+      if (session.up) {
+        emit("onUp");
+        for (const other of sessions()) if (other !== session && other.k === session.k) probe(other);
+      }
+      arrange();
+    }
+
+    function refuse(session, ok) {
+      tell(session, { t: "access", ok });
+      drop(session);
+    }
+
+    /* ---------- the question in the game ---------- */
+
+    function startAsk(session, hs) {
+      const right = H.words(hs.transcript);
+      const pairs = [right, ...H.decoys(right)];
+      for (let i = pairs.length - 1; i > 0; i--) {
+        const j = random(1)[0] % (i + 1);
+        [pairs[i], pairs[j]] = [pairs[j], pairs[i]];
+      }
+      const id = toHex(random(8));
+      ask = { id, session, right, timer: setTimeout(() => pick(id, ""), TIMING.askMs) };
+      tell(session, { t: "access", ok: "waiting" });
+      emit("onAsk", { id, pairs, name: session.name });
+      arrange();
+    }
+
+    function endAsk() {
+      const was = ask;
+      if (!was) return null;
+      clearTimeout(was.timer);
+      ask = null;
+      emit("onAsk", null);
+      return was;
+    }
+
+    function pick(id, words) {
+      if (!ask || ask.id !== id) return;
+      const { session, right } = endAsk();
+      if (words === right) approve(session);
+      else refuse(session, "refused");
+      arrange();
+    }
+
+    /* ---------- the approved web apps ---------- */
+
+    function probe(session) {
+      if (session.probe) return;
+      session.probe = setTimeout(() => drop(session), TIMING.probeMs);
+      tell(session, { t: "probe" });
+    }
+
+    function drop(session) {
+      clearTimeout(session.probe);
+      session.up = false;
+      if (session.room.sessions.get(session.sid) !== session) return;
+      session.room.sessions.delete(session.sid);
+      if (ask && ask.session === session) {
+        endAsk();
+        arrange();
+      }
+      changed();
+    }
+
+    function fromSession(session, message) {
+      clearTimeout(session.probe);
+      session.probe = 0;
+      if (message.t === "alive" || !session.up) return;
+      if (typeof message.c === "string") session.c = message.c;
+      emit("onMessage", message);
+    }
+
+    // The new second room goes to every web app that stays; one that is away learns it in the old room.
+    function cutOff(app) {
+      leaving.push({ app, unsaved: false });
+      state.apps = state.apps.filter((kept) => kept !== app);
+      state.secret = H.newSecret();
+      for (const session of sessions()) {
+        if (session.k === app.k) refuse(session, "refused");
+        else if (session.approved) {
+          session.up = false;
+          tell(session, { t: "access", ok: "yes", room: state.secret });
+        }
+      }
+      arrange();
+    }
+
+    // Read back: true only when the storage certainly keeps no approval of `app`. When the new list cannot be written, the
+    // old one is removed, so that a restart asks every web app again.
+    async function forgotten(app) {
+      const gone = async () => {
+        const kept = await identity.get("state");
+        return !kept || !kept.apps.some((other) => other.k === app.k);
+      };
+      if ((await save()) !== false && (await gone())) return true;
+      return (await identity.remove("state")) !== false && (await gone());
+    }
+
+    // Cut off at once. The card drops it only when the storage has it; else it stays there, and Remove tries again.
+    async function remove(id) {
+      if (!state) return;
+      const app = state.apps.find((kept) => kept.id === id);
+      if (app) cutOff(app);
+      const entry = leaving.find((gone) => gone.app.id === id);
+      if (!entry) return;
+      const held = await forgotten(entry.app).catch(() => false);
+      if (held) leaving = leaving.filter((gone) => gone !== entry);
+      else entry.unsaved = true;
+      changed();
+    }
+
+    function changed() {
+      if (!state) return;
+      const up = on();
+      const list = [
+        ...leaving.map(({ app, unsaved }) => ({ id: app.id, name: app.n, on: false, ...(unsaved && { unsaved }) })),
+        ...state.apps.map((app) => ({ id: app.id, name: app.n, on: up.some((session) => session.k === app.k) }))
+      ];
+      const said = JSON.stringify(list);
+      if (said !== toldApps) {
+        toldApps = said;
+        emit("onApps", list);
+      }
+      emit("onChange");
+    }
+
+    // To every approved web app, sealed for each; an answer of one web app's own request to that one only.
+    function send(message) {
+      let targets = on();
+      if (message.c && ANSWERS.includes(message.t)) {
+        const own = targets.filter((session) => session.c === message.c);
+        if (own.length) targets = own;
+      }
+      for (const session of targets) {
+        // only the latest list and, unless it answers this web app, the latest state need to arrive
+        const latest = message.t === "people" || (message.t === "state" && (!message.q || message.c !== session.c));
+        tell(session, message, latest ? `${session.sid}:${message.t}` : undefined);
+      }
+      return targets.length > 0;
+    }
+
+    const ready = load().catch(() => emit("onChange"));
+    const whenReady = (run) => ready.then(() => (closed || !state ? undefined : run()));
+
+    return {
+      send: (message) => (state ? send(message) : false),
+      pick: (id, words) => whenReady(() => pick(id, words)),
+      remove: (id) => whenReady(() => remove(id)),
+      // The code's room is open for `ms`, TIMING.showMs after a press of Show code; 0 closes it.
+      show: (ms = TIMING.showMs) => whenReady(() => {
+        showUntil = ms > 0 ? clock() + Math.min(ms, TIMING.showMs) : 0;
+        if (ms > 0) refill();
+        return arrange();
+      }),
+      // 128 random bits for one web app, once, within a minute; the code's room is open before it is given.
+      pass: () => whenReady(async () => {
+        const value = toBase64(random(16));
+        passes = [...passes, { value, until: clock() + TIMING.passMs }].slice(-PASSES_MAX);
+        refill();
+        await arrange();
+        return value;
+      }),
+      // The bridge goes to another relay: the web apps are told over the open connection.
+      announce: (url) => {
+        for (const session of on()) tell(session, { t: "relay", url });
+      },
+      pages: () => on().length,
+      check() {
+        for (const room of rooms.values()) room.link.check();
+      },
+      close() {
+        if (closed) return;
+        closed = true;
+        clearTimeout(timer);
+        if (ask) clearTimeout(ask.timer);
+        ask = null;
+        passes = [];
+        for (const room of rooms.values()) leave(room);
+        rooms.clear();
+      },
+      stats() {
+        return { connected: Boolean(current() && current().link.open), pages: on().length, ...counts };
+      }
+    };
+  }
+
+  roles.game = game;
+})();
+</script>
+<script>
+(() => {
+  "use strict";
+
+  const MAX_FRAME = 3900;
+  const PART = 3000;
+  const MAX_PARTS = 64;
+  const RESEND_S = 1;
+  const RTT_KEPT = 20;
+  const TITLE_PREFIX = "OHR0:";
+
+  const ascii = (text) => text.replace(/[\u0080-\uffff]/g, (c) => "\\u" + (0x10000 + c.charCodeAt(0)).toString(16).slice(1));
+
+  function create(options) {
+    const session = options["session"];
+    const send = options["send"];
+    const schedule = options["schedule"];
+    const onMessage = options["onMessage"];
+    const onPeer = options["onPeer"];
+
+    let peer = "";
+    let lastSeq = 0;
+    let lastTaken = 0;
+    let assembly = null;
+    let pending = null;
+    let queue = [];
+    let ackRetry = 0;
+    let dataWrites = 0;
+    let holding = 0;
+    let sent = 0;
+    let received = 0;
+    let resent = 0;
+    let dropped = 0;
+    const rtt = [];
+
+    function write(frame) {
+      sent++;
+      try {
+        send(JSON.stringify(frame));
+      } catch (e) {}
+    }
+
+    function transmit(item) {
+      dataWrites++;
+      const retry = item.retry;
+      schedule(RESEND_S, () => {
+        if (pending !== item || item.retry !== retry) return;
+        item.retry++;
+        resent++;
+        transmit(item);
+      });
+      const frame = { "s": session, "n": item.seq, "a": lastTaken, "to": peer, "r": retry };
+      if (item.first) frame["b"] = 1;
+      if (item.more) frame["m"] = 1;
+      frame["p"] = item.part;
+      write(frame);
+    }
+
+    function pump() {
+      if (holding || pending || !queue.length) return;
+      const item = queue.shift();
+      item.seq = ++lastSeq;
+      item.at = Date.now();
+      pending = item;
+      transmit(item);
+    }
+
+    function frameLength(part) {
+      const to = "x".repeat(Math.max(40, peer.length));
+      return JSON.stringify({ "s": session, "n": 1e9, "a": 1e9, "to": to, "r": 1e9, "b": 1, "m": 1, "p": part }).length;
+    }
+
+    function post(message) {
+      let text = JSON.stringify(message);
+      if (typeof text !== "string") return false;
+      text = ascii(text);
+      const parts = [];
+      for (let at = 0; at < text.length;) {
+        if (parts.length === MAX_PARTS) return false;
+        let part = text.slice(at, at + PART);
+        while (frameLength(part) > MAX_FRAME) part = part.slice(0, part.length >> 1);
+        parts.push(part);
+        at += part.length;
+      }
+      parts.forEach((part, i) => queue.push({ part: part, first: i === 0, more: i < parts.length - 1, seq: 0, retry: 0, at: 0 }));
+      pump();
+      return true;
+    }
+
+    function parse(text) {
+      try {
+        return JSON.parse(text);
+      } catch (e) {
+        return undefined;
+      }
+    }
+
+    function call(fn, value) {
+      try {
+        if (fn) fn(value);
+      } catch (e) {}
+    }
+
+    function drop() {
+      dropped++;
+      return null;
+    }
+
+    function isFrame(frame) {
+      return !!frame && typeof frame === "object" && typeof frame["s"] === "string" && frame["s"] !== "" && frame["s"] !== session
+        && Number.isInteger(frame["n"]) && Number.isInteger(frame["a"]) && typeof frame["to"] === "string";
+    }
+
+    function meet(from) {
+      if (from === peer) return false;
+      if (peer) {
+        pending = null;
+        queue = [];
+        lastTaken = 0;
+        assembly = null;
+      }
+      peer = from;
+      return true;
+    }
+
+    function settle(frame) {
+      if (!pending || frame["to"] !== session || frame["a"] !== pending.seq) return;
+      rtt.push(Date.now() - pending.at);
+      if (rtt.length > RTT_KEPT) rtt.shift();
+      pending = null;
+    }
+
+    function assemble(frame) {
+      if (frame["n"] <= lastTaken) return drop();
+      lastTaken = frame["n"];
+      if (frame["b"] === 1) assembly = [];
+      if (!assembly || assembly.length === MAX_PARTS) {
+        assembly = null;
+        return drop();
+      }
+      assembly.push(frame["p"]);
+      if (frame["m"] === 1) return null;
+      const whole = assembly.join("");
+      assembly = null;
+      return whole;
+    }
+
+    function deliver(whole) {
+      const message = parse(whole);
+      if (message === undefined) drop();
+      else call(onMessage, message);
+    }
+
+    function receive(text) {
+      const frame = typeof text === "string" ? parse(text) : undefined;
+      if (!isFrame(frame)) {
+        drop();
+        return false;
+      }
+      received++;
+      const from = frame["s"];
+      const changed = meet(from);
+      settle(frame);
+      const data = typeof frame["p"] === "string" && frame["n"] > 0;
+      const whole = data ? assemble(frame) : null;
+      const writes = dataWrites;
+      holding++;
+      if (changed) call(onPeer, from);
+      if (whole !== null) deliver(whole);
+      holding--;
+      pump();
+      if (data && dataWrites === writes) write({ "s": session, "n": 0, "a": lastTaken, "to": peer, "r": ++ackRetry });
+      return true;
+    }
+
+    function stats() {
+      return { "sent": sent, "received": received, "resent": resent, "dropped": dropped, "rtt": rtt.slice() };
+    }
+
+    return { post: post, receive: receive, stats: stats, idle: () => !pending && !queue.length };
+  }
+
+  const target = typeof $ !== "undefined" && $.GetContextPanel ? $ : globalThis.window || globalThis;
+  target.OHRemoteLink = { create: create, TITLE_PREFIX: TITLE_PREFIX };
+})();
+</script>
+<script>
+(() => {
+  "use strict";
+
+  const RELAY = "wss://oh-remote-relay.hantu-raya.workers.dev";
+  const PAGE_URL = "https://hantu-raya.github.io/observer-hud-store/remote/v2/";
+  const TITLE_GAP_MS = 15;
+  // Several deployments may share one origin, and so one storage: the page's path is part of each key.
+  const STORE = `hantu.observer_hud.remote.v2${PAGE_URL.replace(/^[a-z]+:\/\/[^/]*/, "").replace(/\/$/, "")}`;
+  const SECRET_KEY = `${STORE}/secret`;
+  const DONE_KEY = `${STORE}/unpaired`;
+  const GAME_SILENT_MS = 20000;
+  const status = document.getElementById("status");
+
+  // Without usable storage the pairing lasts for this load only.
+  function newSecret() {
+    const made = RemoteChannel.newSecret();
+    try {
+      localStorage.setItem(SECRET_KEY, made);
+    } catch (e) {
+      try {
+        localStorage.removeItem(SECRET_KEY); // better none than the one just unpaired
+      } catch (again) {}
+    }
+    return made;
+  }
+  function loadSecret() {
+    try {
+      const kept = localStorage.getItem(SECRET_KEY);
+      if (RemoteChannel.isSecret(kept)) return kept;
+    } catch (e) {}
+    return newSecret();
+  }
+
+  // One title write at a time with a gap, so the game sees each one.
+  const titles = [];
+  let writing = false;
+  function writeNext() {
+    writing = titles.length > 0;
+    if (!writing) return;
+    document.title = titles.shift();
+    setTimeout(writeNext, TITLE_GAP_MS);
+  }
+
+  let channel = null;
+  let relay = null; // the relay the game chose, "" for the built-in one; no channel before it says
+  let secret = "";
+  let pairing = 0; // counts up with each channel: the callbacks of an earlier one do nothing
+  let url = ""; // the page's address, for the game only: never shown, logged or sent anywhere else
+  let settled = false; // the relay has answered or failed: until then the game is given no address
+  let shownAt = -Infinity; // the last press of Show code: a new channel keeps what is left of its time
+  let asked = null; // the question the game is to put
+  let apps = []; // the approved web apps, as the game lists them
+  let spent = false; // the code's five tries are used up
+  let pages = 0;
+  let relayOpen = false;
+  let gameOn = false;
+  let heardAt = 0; // the last link frame from the game
+  let fresh = true; // a page joined or asked since the last state passed on
+  let passed = ""; // what the last state passed on said
+  let done = ""; // the id of the last unpair done
+  try {
+    done = localStorage.getItem(DONE_KEY) || "";
+  } catch (e) {}
+
+  const link = OHRemoteLink.create({
+    session: Array.from(crypto.getRandomValues(new Uint8Array(6)), (b) => b.toString(16).padStart(2, "0")).join(""),
+    send: (text) => {
+      titles.push(OHRemoteLink.TITLE_PREFIX + text);
+      if (!writing) writeNext();
+    },
+    schedule: (seconds, fn) => setTimeout(fn, seconds * 1000),
+    onMessage: (message) => {
+      if (!message) return;
+      if (message.t === "state") passState(message);
+      // answers of the key rows and of MOVE AND RESIZE go out as they come; a repeated one is still an answer
+      else if (["people", "screen", "preview", "pending"].includes(message.t)) send(message);
+      else if (message.t === "relay") choose(message.url);
+      else if (message.t === "unpair") unpair(message.id);
+      else fromCard(message);
+    },
+    // a new session of the game knows nothing yet
+    onPeer: () => {
+      tellGame();
+      tellAsk();
+      link.post({ t: "apps", list: apps });
+      link.post({ t: "spent", on: spent });
+    }
+  });
+
+  const send = (message) => channel !== null && channel.send(message);
+  const tellAsk = () => link.post(asked ? { t: "ask", ...asked } : { t: "ask", id: "" });
+  function tellSpent(on) {
+    if (on === spent) return;
+    spent = on;
+    link.post({ t: "spent", on });
+  }
+
+  // What the game's card says: the pair that was pressed, a web app to remove, the code shown, an address with a pass.
+  function fromCard(message) {
+    if (message.t === "show") {
+      shownAt = message.on === true ? Date.now() : -Infinity;
+      if (channel !== null) channel.show(message.on === true ? undefined : 0);
+    }
+    if (channel === null) return;
+    if (message.t === "pick") channel.pick(message.id, message.words);
+    else if (message.t === "remove") channel.remove(message.id);
+    else if (message.t === "pass") givePass();
+  }
+
+  // The address with a pass goes to the game only, which opens it.
+  function givePass() {
+    const mine = pairing;
+    channel.pass().then((pass) => {
+      if (pass && mine === pairing) link.post({ t: "pass", url: `${url}!${pass}` });
+    });
+  }
+
+  function leave() {
+    pairing++;
+    if (channel !== null) channel.close();
+    channel = null;
+    if (asked !== null) {
+      asked = null;
+      tellAsk();
+    }
+    tellSpent(false);
+    url = "";
+    settled = false;
+    pages = 0;
+    relayOpen = false;
+    fresh = true;
+    passed = "";
+  }
+
+  // The secret stays in the channel and in the address, and both are replaced together.
+  function pair(next) {
+    secret = next;
+    if (relay === null) return;
+    const mine = ++pairing;
+    const current = (handler) => (value) => { if (mine === pairing) handler(value); };
+    url = `${PAGE_URL}#${secret}${relay && `@${relay.slice(relay.indexOf("//") + 2)}`}`;
+    channel = RemoteChannel.create({
+      relay: relay || RELAY,
+      secret,
+      role: "game",
+      store: STORE,
+      onUp: current(() => {
+        fresh = true;
+        send({ t: "game", on: gameOn });
+      }),
+      onChange: current(answered),
+      onMessage: current(fromPage),
+      onAsk: current((ask) => {
+        asked = ask;
+        tellAsk();
+      }),
+      onApps: current((list) => {
+        apps = list;
+        link.post({ t: "apps", list });
+      }),
+      onSpent: current(tellSpent)
+    });
+    const left = shownAt + RemoteChannel.internal.TIMING.showMs - Date.now();
+    if (left > 0) channel.show(left);
+  }
+
+  function answered() {
+    const first = !settled;
+    settled = true;
+    if (!update() && first) tellGame();
+  }
+
+  // Another relay keeps the code and the approved web apps: they are told, the old one is left and the new one joined.
+  function choose(next) {
+    if (next === relay || !(next === "" || RemoteChannel.readRelay(next) === next)) return;
+    if (channel !== null) channel.announce(next);
+    leave();
+    relay = next;
+    pair(secret);
+    tellGame();
+  }
+
+  // Read back: true only when the storage certainly keeps no other secret than `next`.
+  function oldGone(next) {
+    try {
+      const kept = localStorage.getItem(SECRET_KEY);
+      return kept === null || kept === next;
+    } catch (e) {
+      return false;
+    }
+  }
+
+  // A page with the old address stays in the old room, which the HUD never enters again. The game asks until it hears
+  // the id back, so an id done before makes no other secret.
+  function unpair(id) {
+    if (typeof id !== "string" || !id) return;
+    if (id !== done) {
+      const next = newSecret();
+      if (!oldGone(next)) return; // say nothing: the game keeps the old page locked out, and asks again
+      leave();
+      pair(next);
+      done = id; // after the new secret: a page that stops between the two does the unpair again
+      try {
+        localStorage.setItem(DONE_KEY, id);
+      } catch (e) {} // then only this load knows it
+    }
+    tellGame();
+    show();
+  }
+
+  function show() {
+    const state = relayOpen ? "connected" : "down";
+    status.textContent = `relay ${state}, ${pages} page(s), game ${gameOn ? "answering" : "silent"}`;
+  }
+  function tellGame() {
+    link.post({ t: "bridge", url: settled ? url : "", peers: pages, relay: relayOpen, done });
+  }
+  // One message to the game for each change, true when one went. No web apps without a relay connection.
+  function update() {
+    const open = channel !== null && channel.stats().connected;
+    const now = open ? channel.pages() : 0;
+    const changed = open !== relayOpen || now !== pages;
+    if (changed) {
+      relayOpen = open;
+      pages = now;
+      tellGame();
+    }
+    show();
+    return changed;
+  }
+
+  // The game repeats its state to test this page. A repeat stops here, so that an idle pairing stays quiet.
+  function passState(message) {
+    const said = JSON.stringify([message.h, message.v, message.s, message.watching]);
+    if (!message.q && !fresh && said === passed) return;
+    if (!send(message)) return;
+    passed = said;
+    fresh = false;
+  }
+
+  function fromPage(message) {
+    if (message.t === "hi") {
+      fresh = true; // the page may have missed the last one: its answer must pass, changed or not
+      link.post(message);
+    } else if (message.t === "op") {
+      link.post(message);
+    } else if (message.t === "diag") {
+      send({
+        t: "diag",
+        ua: navigator.userAgent,
+        visibility: document.visibilityState,
+        link: link.stats(),
+        channel: channel.stats()
+      });
+    }
+  }
+
+  function checkGame() {
+    const on = heardAt > 0 && Date.now() - heardAt < GAME_SILENT_MS;
+    if (on === gameOn) return;
+    gameOn = on;
+    send({ t: "game", on });
+    show();
+  }
+
+  function fromGame() {
+    if (location.hash.length < 2) return;
+    let text;
+    try {
+      text = decodeURIComponent(location.hash.slice(1));
+    } catch (e) {
+      return;
+    }
+    if (!link.receive(text)) return;
+    heardAt = Date.now();
+    checkGame();
+  }
+
+  addEventListener("hashchange", fromGame);
+  // The connection is also looked at here, in case a change was not told.
+  setInterval(() => {
+    checkGame();
+    update();
+  }, 1000);
+  pair(loadSecret());
+  show();
+  fromGame(); // the frame the page was loaded with
+})();
+</script>
+</body>
+</html>
