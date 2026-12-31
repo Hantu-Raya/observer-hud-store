@@ -3,7 +3,7 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-AjdfacgyK57rcCR66gV6pXdpTXURgC//AHYdj+TlhWs=' 'sha256-FJx2rN2Na7g7mv0v0II49L79D2bz0lS6ZAfWIwXMhFs=' 'sha256-rlNLDkhuQ26sFnys6tc9k2797/3TWbY4jqmN3mn/7gA='; connect-src wss://oh-remote-relay.hantu-raya.workers.dev; img-src data:; base-uri 'none'; form-action 'none'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-YEkEwi5bpjX2O4COc4v1wgYQWAt8ZZFJmJo+zciCbKU=' 'sha256-BaT3MDHUIaYR6M429uVaAo297Ncf+gkLFVFJrNpDfBY=' 'sha256-NEHhA2nUYrP1IaH8a+srXYZG6c22Gwn9fVdGGQfPTeg='; connect-src wss://oh-remote-relay.hantu-raya.workers.dev; img-src data:; base-uri 'none'; form-action 'none'">
 <meta name="robots" content="noindex">
 <meta name="referrer" content="no-referrer">
 <title>Observer HUD bridge</title>
@@ -49,6 +49,7 @@
   const fromBase64 = (text) => Uint8Array.from(atob(text.replace(/-/g, "+").replace(/_/g, "/")), (c) => c.charCodeAt(0));
 
   const newSecret = () => toBase64(random(32));
+  const isSecret = (text) => typeof text === "string" && SECRET_SHAPE.test(text);
 
   // The room name, and the two one-way keys bound to it.
   async function derive(secret, relay, role) {
@@ -103,15 +104,14 @@
   function create(options) {
     const { relay, secret, role } = options;
     if (role !== "game" && role !== "page") throw new Error("RemoteChannel: bad role");
-    if (typeof secret !== "string" || !SECRET_SHAPE.test(secret)) throw new Error("RemoteChannel: bad secret");
-    const time = { ...TIMING, ...options.timing };
+    if (!isSecret(secret)) throw new Error("RemoteChannel: bad secret");
     const counts = { connects: 0, sent: 0, received: 0, refused: 0, lastPong: 0 };
     let keys = null;
     let conn = null; // the current socket, with everything that dies with it
     let closed = false;
     let status = ""; // what was last reported: "", "up" or the reason of onDown
     let retryTimer = 0;
-    let retryMs = time.retryMinMs;
+    let retryMs = TIMING.retryMinMs;
     let held = false; // waiting out 4001 or 4003
     let inbox = Promise.resolve();
     let outbox = Promise.resolve();
@@ -172,7 +172,7 @@
         c.helloAt = clock();
         hello(c);
       };
-      const wait = c.helloAt + time.helloMs - clock();
+      const wait = c.helloAt + TIMING.helloMs - clock();
       if (wait > 0) c.hello = setTimeout(send, wait);
       else send();
     }
@@ -244,7 +244,7 @@
       // not waiting for onclose: a dead socket takes minutes to report it
       c.pong = setTimeout(() => {
         if (c === conn) lost(0);
-      }, time.pongMs);
+      }, TIMING.pongMs);
     }
 
     function pong(c) {
@@ -270,9 +270,9 @@
       drop();
       if (closed) return;
       held = code === REPLACED || code === FULL;
-      const wait = code === REPLACED ? time.replacedMs : code === FULL ? time.fullMs : retryMs;
-      if (!held) retryMs = Math.min(retryMs * 2, time.retryMaxMs);
-      retryTimer = setTimeout(connect, wait * (1 + Math.random() * time.jitter));
+      const wait = code === REPLACED ? TIMING.replacedMs : code === FULL ? TIMING.fullMs : retryMs;
+      if (!held) retryMs = Math.min(retryMs * 2, TIMING.retryMaxMs);
+      retryTimer = setTimeout(connect, wait * (1 + Math.random() * TIMING.jitter));
       down(code === FULL ? "full" : "relay");
     }
 
@@ -296,13 +296,13 @@
       }
       c.opening = setTimeout(() => {
         if (c === conn) lost(0);
-      }, time.pongMs);
+      }, TIMING.pongMs);
       c.socket.onopen = () => {
         if (c !== conn) return;
         clearTimeout(c.opening);
         counts.connects++;
-        retryMs = time.retryMinMs;
-        c.ping = setInterval(() => ping(c), time.pingMs);
+        retryMs = TIMING.retryMinMs;
+        c.ping = setInterval(() => ping(c), TIMING.pingMs);
         hello(c);
       };
       c.socket.onmessage = (event) => {
@@ -322,7 +322,7 @@
         ping(conn);
         return;
       }
-      retryMs = time.retryMinMs;
+      retryMs = TIMING.retryMinMs;
       connect();
     }
 
@@ -357,7 +357,7 @@
     };
   }
 
-  globalThis.RemoteChannel = Object.freeze({ create, newSecret });
+  globalThis.RemoteChannel = Object.freeze({ create, newSecret, isSecret });
 })();
 </script>
 <script>
@@ -369,6 +369,7 @@
   const MAX_PARTS = 64;
   const RESEND_S = 1;
   const RTT_KEPT = 20;
+  const TITLE_PREFIX = "OHR0:";
 
   const ascii = (text) => text.replace(/[\u0080-\uffff]/g, (c) => "\\u" + (0x10000 + c.charCodeAt(0)).toString(16).slice(1));
 
@@ -516,7 +517,7 @@
       const frame = typeof text === "string" ? parse(text) : undefined;
       if (!isFrame(frame)) {
         drop();
-        return;
+        return false;
       }
       received++;
       const from = frame["s"];
@@ -531,6 +532,7 @@
       holding--;
       pump();
       if (data && dataWrites === writes) write({ "s": session, "n": 0, "a": lastTaken, "to": peer, "r": ++ackRetry });
+      return true;
     }
 
     function stats() {
@@ -541,7 +543,7 @@
   }
 
   const target = typeof $ !== "undefined" && $.GetContextPanel ? $ : globalThis.window || globalThis;
-  target.OHRemoteLink = { create: create };
+  target.OHRemoteLink = { create: create, TITLE_PREFIX: TITLE_PREFIX };
 })();
 </script>
 <script>
@@ -550,10 +552,9 @@
 
   const RELAY = "wss://oh-remote-relay.hantu-raya.workers.dev";
   const PAGE_URL = "https://hantu-raya.github.io/observer-hud-store/remote/v1/";
-  const PREFIX = "OHR0:";
   const TITLE_GAP_MS = 15;
   const SECRET_KEY = "hantu.observer_hud.remote/secret";
-  const SECRET_SHAPE = /^[A-Za-z0-9_-]{43}$/;
+  const DONE_KEY = "hantu.observer_hud.remote/unpaired";
   const GAME_SILENT_MS = 20000;
   const status = document.getElementById("status");
 
@@ -572,7 +573,7 @@
   function loadSecret() {
     try {
       const kept = localStorage.getItem(SECRET_KEY);
-      if (kept && SECRET_SHAPE.test(kept)) return kept;
+      if (RemoteChannel.isSecret(kept)) return kept;
     } catch (e) {}
     return newSecret();
   }
@@ -596,18 +597,23 @@
   let heardAt = 0; // the last link frame from the game
   let fresh = true; // a page joined or asked since the last state passed on
   let passed = ""; // what the last state passed on said
+  let done = ""; // the id of the last unpair done
+  try {
+    done = localStorage.getItem(DONE_KEY) || "";
+  } catch (e) {}
 
   const link = OHRemoteLink.create({
     session: Array.from(crypto.getRandomValues(new Uint8Array(6)), (b) => b.toString(16).padStart(2, "0")).join(""),
     send: (text) => {
-      titles.push(PREFIX + text);
+      titles.push(OHRemoteLink.TITLE_PREFIX + text);
       if (!writing) writeNext();
     },
     schedule: (seconds, fn) => setTimeout(fn, seconds * 1000),
     onMessage: (message) => {
       if (!message) return;
       if (message.t === "state") passState(message);
-      else if (message.t === "unpair") unpair();
+      else if (message.t === "people") channel.send(message);
+      else if (message.t === "unpair") unpair(message.id);
     },
     onPeer: () => tellGame()
   });
@@ -631,14 +637,22 @@
     });
   }
 
-  // A page with the old address stays in the old room, which the HUD never enters again.
-  function unpair() {
-    channel.close();
-    pages = 0;
-    relayOpen = false;
-    fresh = true;
-    passed = "";
-    pair(newSecret());
+  // A page with the old address stays in the old room, which the HUD never enters again. The game asks until it hears
+  // the id back, so an id done before makes no other secret.
+  function unpair(id) {
+    if (typeof id !== "string" || !id) return;
+    if (id !== done) {
+      channel.close();
+      pages = 0;
+      relayOpen = false;
+      fresh = true;
+      passed = "";
+      pair(newSecret());
+      done = id; // after the new secret: a page that stops between the two does the unpair again
+      try {
+        localStorage.setItem(DONE_KEY, id);
+      } catch (e) {} // then only this load knows it
+    }
     tellGame();
     show();
   }
@@ -648,7 +662,7 @@
     status.textContent = `relay ${relay}, ${pages} page(s), game ${gameOn ? "answering" : "silent"}`;
   }
   function tellGame() {
-    link.post({ t: "bridge", url, peers: pages, relay: relayOpen });
+    link.post({ t: "bridge", url, peers: pages, relay: relayOpen, done });
   }
   // One message to the game for each change. No pages without a relay connection.
   function update(count) {
@@ -704,9 +718,7 @@
     } catch (e) {
       return;
     }
-    const before = link.stats().received;
-    link.receive(text);
-    if (link.stats().received === before) return;
+    if (!link.receive(text)) return;
     heardAt = Date.now();
     checkGame();
   }
