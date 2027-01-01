@@ -13,24 +13,27 @@
   :focus-visible { outline: 3px solid #9fd77a; outline-offset: 2px; }
 </style>
 <h1>Match to CSV</h1>
-<p>Press <b>EXPORT CSV</b> on the post-game board, then paste here with Ctrl+V. The files are made in this browser. Nothing is uploaded.</p>
+<p>Press <b>EXPORT CSV</b> on the post-game board, then paste here with Ctrl+V. A long match comes in parts: press the button again for each one and paste it too. The files are made in this browser. Nothing is uploaded.</p>
 <label for="data">Match data</label>
 <textarea id="data" autofocus spellcheck="false"></textarea>
 <p id="status" role="status">Waiting for match data.</p>
-<button id="purchases" disabled>Save purchases.csv</button>
-<button id="timeline" disabled>Save timeline.csv</button>
+<button id="all" disabled>Save all files (.zip)</button>
+<div id="files"></div>
 <script>
 "use strict";
-// The post-game board's csvText() (pg_board.js) writes what is read here.
-const PREFIX = "OHCSV1:";
-const MAX_TEXT = 200000;
+// The post-game board's csvText() and csvSplit() (pg_board.js) write what is read here.
+const PART = /^OHCSV2:(\d{1,2})\/(\d{1,2}):([\d.]{1,40}):([\s\S]*)$/;
+const MAX_TEXT = 1000000;
 const HEROES = new Map([[6, "Abrams"], [77, "Apollo"], [88, "Baba"], [15, "Bebop"], [72, "Billy"], [16, "Calico"], [81, "Celeste"], [78, "Deadman Danny"],
   [64, "Drifter"], [11, "Dynamo"], [76, "Graves"], [17, "Grey Talon"], [13, "Haze"], [14, "Holliday"], [1, "Infernus"], [20, "Ivy"], [12, "Kelvin"],
   [4, "Lady Geist"], [31, "Lash"], [8, "McGinnis"], [63, "Mina"], [52, "Mirage"], [18, "Mo & Krill"], [87, "Nurse Harrow"], [67, "Paige"],
   [10, "Paradox"], [50, "Pocket"], [84, "Rat King"], [79, "Rem"], [2, "Seven"], [19, "Shiv"], [80, "Silver"], [60, "Sinclair"], [85, "Solomon"],
   [69, "The Doorman"], [65, "Venator"], [66, "Victor"], [3, "Vindicta"], [86, "Violet"], [35, "Viscous"], [58, "Vyper"], [25, "Warden"],
   [7, "Wraith"], [27, "Yamato"]]);
-const COLUMNS = { souls: "souls", kills: "kills", deaths: "deaths", pdmg: "player_damage", odmg: "objective_damage", heal: "healing", taken: "damage_taken" };
+const STATS = { souls: "souls", kills: "kills", deaths: "deaths", assists: "assists", pdmg: "player_damage", odmg: "objective_damage", heal: "healing",
+  taken: "damage_taken" };
+const FINAL = ["souls", "kills", "deaths", "assists", "pdmg", "odmg", "heal"];
+const TIERS = { tier1: "Guardian", tier2: "Walker", base: "Base Guardians" };
 
 const clock = (s) => `${Math.floor(s / 60)}:${String(Math.floor(s % 60)).padStart(2, "0")}`;
 // Text a spreadsheet would run as a formula gets a leading apostrophe.
@@ -43,63 +46,139 @@ function cell(value) {
 // The byte order mark makes Excel read the file as UTF-8.
 const csv = (rows) => `\ufeff${rows.map((row) => row.map(cell).join(",")).join("\r\n")}\r\n`;
 
-function readMatch(text) {
-  const raw = String(text).trim();
-  if (!raw.startsWith(PREFIX) || raw.length > MAX_TEXT) throw new Error("This is not match data from the post-game board.");
+const heroName = (id) => HEROES.get(id) || null;
+const SAY = { foreign: "This is not match data from the post-game board.", damaged: "This match data is damaged, or from a newer version of the HUD." };
+
+// Keeps the parts pasted so far; gives the match once all of them are in. A part of another match starts over.
+function collect(held, text) {
+  const found = PART.exec(String(text).trim());
+  if (!found || text.length > MAX_TEXT) throw new Error(SAY.foreign);
+  const [, part, count, id, chunk] = found;
+  const next = held && held.id === id && held.count === Number(count) ? held : { id, count: Number(count), parts: new Map() };
+  if (!(part >= 1 && Number(part) <= next.count)) throw new Error(SAY.damaged);
+  next.parts.set(Number(part), chunk);
+  next.missing = Array.from({ length: next.count }, (_, i) => i + 1).filter((i) => !next.parts.has(i));
+  if (!next.missing.length) next.match = readMatch(next);
+  return next;
+}
+function readMatch({ id, count, parts }) {
+  const text = Array.from({ length: count }, (_, i) => parts.get(i + 1)).join("");
+  if (text.length !== Number(id.split(".")[1])) throw new Error("A part is cut off. Copy it again.");
   let data;
-  try { data = JSON.parse(raw.slice(PREFIX.length)); } catch (e) { throw new Error("The match data is cut off. Press EXPORT CSV again."); }
+  try { data = JSON.parse(text); } catch (e) { throw new Error(SAY.damaged); }
   const number = (n) => n === null || Number.isFinite(n);
-  const good = data && data.v === 1 && /^\d{0,12}$/.test(data.m) && [data.t, data.k, data.p, data.i, data.b].every(Array.isArray) && data.t.every(Number.isFinite) &&
-    data.k.every((key) => Object.hasOwn(COLUMNS, key)) &&
-    data.p.every((p) => Array.isArray(p) && Number.isInteger(p[0]) && Array.isArray(p[2]) && p[2].length === data.k.length &&
-      p[2].every((list) => Array.isArray(list) && list.length === data.t.length && list.every(number))) &&
-    data.b.every((b) => Array.isArray(b) && Number.isInteger(b[0]) && typeof data.i[b[1]] === "string" && Number.isFinite(b[2]) && number(b[3]));
-  if (!good) throw new Error("This match data is damaged, or from a newer version of the HUD.");
+  const list = (value, check) => Array.isArray(value) && value.every(check);
+  const word = (n) => typeof data.words[n] === "string";
+  const series = (value) => list(value, number) && value.length === data.t.length;
+  const named = (value) => list(value, (row) => list(row, (entry) => word(entry[0]) && list(entry[1], number)));
+  const perPlayer = (value) => Array.isArray(value) && value.length === data.players.length;
+  const good = data && data.v === 2 && /^\d{0,12}$/.test(data.m) && Number.isFinite(data.d) && list(data.words, (text) => typeof text === "string") &&
+    list(data.t, Number.isFinite) && list(data.k, (key) => Object.hasOwn(STATS, key)) &&
+    list(data.teams, (team) => list(team[2], Number.isInteger)) && data.teams.length === 2 &&
+    list(data.players, (player) => Number.isInteger(player[0]) && list(player[4], Number.isFinite) && list(player[5], Number.isFinite) && Array.isArray(player[6])) &&
+    [data.p, data.src, data.dmg, data.slots].every(perPlayer) && list(data.p, (rows) => rows.length === data.k.length && rows.every(series)) &&
+    named(data.src) && named(data.dmg) && list(data.slots, (row) => list(row, (slot) => word(slot[0]) && number(slot[1]))) &&
+    list(data.lead, (point) => list(point, Number.isFinite)) && Array.isArray(data.obj) &&
+    list(data.b, (buy) => Number.isInteger(buy[0]) && word(buy[1]) && number(buy[2]) && number(buy[3]));
+  if (!good) throw new Error(SAY.damaged);
   return data;
 }
-function purchasesCsv(data) {
-  const team = new Map(data.p.map(([hero, side]) => [hero, side]));
-  const rows = data.b.slice().sort((a, b) => a[2] - b[2]).map(([hero, item, bought, sold]) =>
-    [data.m, team.get(hero) || null, hero, HEROES.get(hero) || null, data.i[item], bought, clock(bought), sold || null, String(data.s || "")]);
-  return csv([["match_id", "team", "hero_id", "hero", "item", "bought_s", "bought", "sold_s", "source"], ...rows]);
+
+const totals = (growth) => {
+  let last = 0;
+  return growth.map((step) => (step === null ? null : (last += step)));
+};
+const teamName = (data, side) => (data.teams[side - 1] ? data.teams[side - 1][0] : null);
+const who = (data, player) => [player[1], teamName(data, player[1]), player[0], heroName(player[0]), player[3] || player[2]];
+const WHO = ["team", "team_name", "hero_id", "hero", "player"];
+
+// File name -> rows, the first one the header. A file with nothing to say is left out.
+function tables(data) {
+  const byHero = new Map(data.players.map((player) => [player[0], player]));
+  const breakdown = (lists) => data.players.flatMap((player, i) => lists[i].flatMap(([word, growth]) =>
+    totals(growth).map((value, column) => [data.t[column], clock(data.t[column]), ...who(data, player), data.words[word], value]))).filter((row) => row.at(-1) !== null);
+  const sum = (side, stat) => data.players.filter((player) => player[1] === side).reduce((all, player) => all + player[4][stat], 0);
+  const source = { hud: "logged by the HUD", "hud, gaps": "logged by the HUD, some may be missing" }[data.s] || data.s;
+  const files = {
+    match: [["match_id", "duration_s", "duration", "mode", "organiser", "series"], [data.m, data.d, clock(data.d), data.mode, data.org, data.series]],
+    teams: [["team", "team_name", "result", ...FINAL.map((key) => STATS[key])],
+      ...data.teams.map(([name, result], i) => [i + 1, name, result, ...FINAL.map((_, stat) => sum(i + 1, stat))])],
+    bans: [["team", "team_name", "hero_id", "hero"], ...data.teams.flatMap(([name, , bans], i) => bans.map((id) => [i + 1, name, id, heroName(id)]))],
+    players: [[...WHO, "steam_name", "mvp_rank", ...FINAL.map((key) => STATS[key]), "healing_only", "barriers", "best_in"],
+      ...data.players.map((player) => [...who(data, player), player[2], player[7] || null, ...player[4], ...player[5], player[6].map((key) => STATS[key]).join(" ")])],
+    timeline: [["time_s", "time", ...WHO, ...data.k.map((key) => STATS[key])],
+      ...data.k.length ? data.t.flatMap((time, column) => data.players.map((player, i) =>
+        [time, clock(time), ...who(data, player), ...data.p[i].map((growth) => totals(growth)[column])])) : []],
+    souls_by_source: [["time_s", "time", ...WHO, "source", "souls"], ...breakdown(data.src)],
+    damage_breakdown: [["time_s", "time", ...WHO, "damage_from", "damage"], ...breakdown(data.dmg)],
+    team_souls: [["time_s", "time", "team1_souls", "team2_souls", "team1_lead"], ...data.lead.map(([time, a, b]) => [time, clock(time), a, b, a - b])],
+    objectives: [["time_s", "time", "objective", "lost_by_team", "lost_by", "taken_by_team", "taken_by"],
+      ...data.obj.map(([time, tier, owner, killer]) => [time, clock(time), TIERS[tier] || String(tier), owner, teamName(data, owner), killer, teamName(data, killer)])],
+    final_items: [[...WHO, "slot", "item", "bought_s", "bought"],
+      ...data.players.flatMap((player, i) => data.slots[i].map(([word, at], slot) => [...who(data, player), slot + 1, data.words[word], at, at === null ? null : clock(at)]))],
+    purchases: [["bought_s", "bought", ...WHO, "item", "sold_s", "source"],
+      ...data.b.slice().sort((a, b) => a[2] - b[2]).map(([hero, word, at, sold]) =>
+        [at, clock(at), ...(byHero.has(hero) ? who(data, byHero.get(hero)) : [null, null, hero, heroName(hero), null]), data.words[word], sold || null, source])]
+  };
+  return Object.entries(files).filter(([, rows]) => rows.length > 1);
 }
-function timelineCsv(data) {
-  const rows = [];
-  const totals = data.p.map(([, , lists]) => lists.map((list) => {
-    let last = 0;
-    return list.map((step) => (step === null ? null : (last += step)));
-  }));
-  data.t.forEach((time, column) => data.p.forEach(([hero, side], i) =>
-    rows.push([data.m, time, clock(time), side || null, hero, HEROES.get(hero) || null, ...totals[i].map((list) => list[column])])));
-  return csv([["match_id", "time_s", "time", "team", "hero_id", "hero", ...data.k.map((key) => COLUMNS[key])], ...rows]);
+
+const CRC = Array.from({ length: 256 }, (_, n) => {
+  for (let k = 0; k < 8; k++) n = n & 1 ? 0xedb88320 ^ (n >>> 1) : n >>> 1;
+  return n >>> 0;
+});
+const crc32 = (bytes) => (bytes.reduce((crc, byte) => CRC[(crc ^ byte) & 255] ^ (crc >>> 8), 0xffffffff) ^ 0xffffffff) >>> 0;
+// A zip with the files stored as they are: [[name, text], ...] to bytes.
+function zip(files) {
+  const encode = (text) => new TextEncoder().encode(text);
+  const fields = (list) => list.flatMap(([size, value]) => Array.from({ length: size }, (_, i) => (value >>> (8 * i)) & 255));
+  const DATE = 0x21;
+  const body = [];
+  const index = [];
+  let offset = 0;
+  for (const [name, text] of files) {
+    const title = encode(name);
+    const bytes = encode(text);
+    const common = [[2, 20], [2, 0x800], [2, 0], [2, 0], [2, DATE], [4, crc32(bytes)], [4, bytes.length], [4, bytes.length], [2, title.length], [2, 0]];
+    const local = Uint8Array.from([...fields([[4, 0x04034b50], ...common]), ...title]);
+    index.push(Uint8Array.from([...fields([[4, 0x02014b50], [2, 20], ...common, [2, 0], [2, 0], [2, 0], [4, 0], [4, offset]]), ...title]));
+    body.push(local, bytes);
+    offset += local.length + bytes.length;
+  }
+  const size = index.reduce((all, entry) => all + entry.length, 0);
+  const end = Uint8Array.from(fields([[4, 0x06054b50], [2, 0], [2, 0], [2, files.length], [2, files.length], [4, size], [4, offset], [2, 0]]));
+  return [...body, ...index, end];
 }
 
 if (typeof document !== "undefined") {
   const find = (id) => document.getElementById(id);
-  let match = null;
-  const save = (name, text) => {
+  let held = null;
+  const save = (name, parts, type) => {
     const link = document.createElement("a");
-    link.href = URL.createObjectURL(new Blob([text], { type: "text/csv;charset=utf-8" }));
-    link.download = `deadlock-${match.m || "match"}-${name}.csv`;
+    link.href = URL.createObjectURL(new Blob(parts, { type }));
+    link.download = `deadlock-${held.match.m || "match"}${name}`;
     link.click();
     setTimeout(() => URL.revokeObjectURL(link.href), 10000);
   };
+  const show = (files) => {
+    find("all").disabled = !files.length;
+    find("files").replaceChildren(...files.map(([name, rows]) => {
+      const button = document.createElement("button");
+      button.textContent = `${name}.csv (${rows.length - 1})`;
+      button.addEventListener("click", () => save(`-${name}.csv`, [csv(rows)], "text/csv;charset=utf-8"));
+      return button;
+    }));
+  };
   find("data").addEventListener("input", () => {
-    match = null;
-    let note = "Waiting for match data.";
-    if (find("data").value.trim()) {
-      try {
-        match = readMatch(find("data").value);
-        const source = match.s === "deadlock-api" ? "from deadlock-api" : match.s === "hud" ? "logged by the HUD" : "logged by the HUD, some may be missing";
-        note = `Match ${match.m}: ${match.p.length} players, ${match.t.length} points in time, ${match.b.length ? `${match.b.length} purchases ${source}` : "no purchases"}.`;
-      } catch (e) { note = e.message; }
-    }
-    find("status").textContent = note;
-    find("purchases").disabled = !match || !match.b.length;
-    find("timeline").disabled = !match || !match.t.length;
+    const text = find("data").value;
+    if (!text.trim()) return;
+    find("data").value = "";
+    try { held = collect(held, text); } catch (e) { find("status").textContent = e.message; return; }
+    show(held.match ? tables(held.match) : []);
+    find("status").textContent = held.match ? `Match ${held.match.m} is complete. Save all files, or only one.`
+      : `${held.count - held.missing.length} of ${held.count} parts are in. Still needed: part ${held.missing.join(", ")}. Press the button on the board again and paste here.`;
   });
-  find("purchases").addEventListener("click", () => save("purchases", purchasesCsv(match)));
-  find("timeline").addEventListener("click", () => save("timeline", timelineCsv(match)));
+  find("all").addEventListener("click", () => save(".zip", zip(tables(held.match).map(([name, rows]) => [`${name}.csv`, csv(rows)])), "application/zip"));
 }
 </script>
 </html>
