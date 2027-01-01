@@ -1,0 +1,105 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'">
+<title>Observer HUD match to CSV</title>
+<style>
+  body { margin: 0 auto; padding: 32px 20px; max-width: 720px; background: #10130d; color: #ffefd7; font: 16px/1.5 system-ui, sans-serif; }
+  h1 { font-size: 24px; margin: 0 0 8px; }
+  textarea { box-sizing: border-box; width: 100%; height: 120px; margin: 12px 0; padding: 10px; background: #1b1f17; color: inherit; border: 1px solid #ffefd755; font: 13px monospace; }
+  button { padding: 10px 16px; margin: 0 8px 8px 0; background: #ffefd7; color: #10130d; border: 0; font: inherit; font-weight: 600; cursor: pointer; }
+  button:disabled { opacity: .35; cursor: default; }
+  :focus-visible { outline: 3px solid #9fd77a; outline-offset: 2px; }
+</style>
+<h1>Match to CSV</h1>
+<p>Press <b>EXPORT CSV</b> on the post-game board, then paste here with Ctrl+V. The files are made in this browser. Nothing is uploaded.</p>
+<label for="data">Match data</label>
+<textarea id="data" autofocus spellcheck="false"></textarea>
+<p id="status" role="status">Waiting for match data.</p>
+<button id="purchases" disabled>Save purchases.csv</button>
+<button id="timeline" disabled>Save timeline.csv</button>
+<script>
+"use strict";
+// The post-game board's csvText() (pg_board.js) writes what is read here.
+const PREFIX = "OHCSV1:";
+const MAX_TEXT = 200000;
+const HEROES = new Map([[6, "Abrams"], [77, "Apollo"], [88, "Baba"], [15, "Bebop"], [72, "Billy"], [16, "Calico"], [81, "Celeste"], [78, "Deadman Danny"],
+  [64, "Drifter"], [11, "Dynamo"], [76, "Graves"], [17, "Grey Talon"], [13, "Haze"], [14, "Holliday"], [1, "Infernus"], [20, "Ivy"], [12, "Kelvin"],
+  [4, "Lady Geist"], [31, "Lash"], [8, "McGinnis"], [63, "Mina"], [52, "Mirage"], [18, "Mo & Krill"], [87, "Nurse Harrow"], [67, "Paige"],
+  [10, "Paradox"], [50, "Pocket"], [84, "Rat King"], [79, "Rem"], [2, "Seven"], [19, "Shiv"], [80, "Silver"], [60, "Sinclair"], [85, "Solomon"],
+  [69, "The Doorman"], [65, "Venator"], [66, "Victor"], [3, "Vindicta"], [86, "Violet"], [35, "Viscous"], [58, "Vyper"], [25, "Warden"],
+  [7, "Wraith"], [27, "Yamato"]]);
+const COLUMNS = { souls: "souls", kills: "kills", deaths: "deaths", pdmg: "player_damage", odmg: "objective_damage", heal: "healing", taken: "damage_taken" };
+
+const clock = (s) => `${Math.floor(s / 60)}:${String(Math.floor(s % 60)).padStart(2, "0")}`;
+// Text a spreadsheet would run as a formula gets a leading apostrophe.
+function cell(value) {
+  if (value === null || value === undefined) return "";
+  if (typeof value === "number") return String(value);
+  const text = /^[=+\-@\t\r]/.test(value) ? `'${value}` : value;
+  return /[",\r\n]/.test(text) ? `"${text.replace(/"/g, '""')}"` : text;
+}
+// The byte order mark makes Excel read the file as UTF-8.
+const csv = (rows) => `\ufeff${rows.map((row) => row.map(cell).join(",")).join("\r\n")}\r\n`;
+
+function readMatch(text) {
+  const raw = String(text).trim();
+  if (!raw.startsWith(PREFIX) || raw.length > MAX_TEXT) throw new Error("This is not match data from the post-game board.");
+  let data;
+  try { data = JSON.parse(raw.slice(PREFIX.length)); } catch (e) { throw new Error("The match data is cut off. Press EXPORT CSV again."); }
+  const number = (n) => n === null || Number.isFinite(n);
+  const good = data && data.v === 1 && /^\d{0,12}$/.test(data.m) && [data.t, data.k, data.p, data.i, data.b].every(Array.isArray) && data.t.every(Number.isFinite) &&
+    data.k.every((key) => Object.hasOwn(COLUMNS, key)) &&
+    data.p.every((p) => Array.isArray(p) && Number.isInteger(p[0]) && Array.isArray(p[2]) && p[2].length === data.k.length &&
+      p[2].every((list) => Array.isArray(list) && list.length === data.t.length && list.every(number))) &&
+    data.b.every((b) => Array.isArray(b) && Number.isInteger(b[0]) && typeof data.i[b[1]] === "string" && Number.isFinite(b[2]) && number(b[3]));
+  if (!good) throw new Error("This match data is damaged, or from a newer version of the HUD.");
+  return data;
+}
+function purchasesCsv(data) {
+  const team = new Map(data.p.map(([hero, side]) => [hero, side]));
+  const rows = data.b.slice().sort((a, b) => a[2] - b[2]).map(([hero, item, bought, sold]) =>
+    [data.m, team.get(hero) || null, hero, HEROES.get(hero) || null, data.i[item], bought, clock(bought), sold || null, String(data.s || "")]);
+  return csv([["match_id", "team", "hero_id", "hero", "item", "bought_s", "bought", "sold_s", "source"], ...rows]);
+}
+function timelineCsv(data) {
+  const rows = [];
+  const totals = data.p.map(([, , lists]) => lists.map((list) => {
+    let last = 0;
+    return list.map((step) => (step === null ? null : (last += step)));
+  }));
+  data.t.forEach((time, column) => data.p.forEach(([hero, side], i) =>
+    rows.push([data.m, time, clock(time), side || null, hero, HEROES.get(hero) || null, ...totals[i].map((list) => list[column])])));
+  return csv([["match_id", "time_s", "time", "team", "hero_id", "hero", ...data.k.map((key) => COLUMNS[key])], ...rows]);
+}
+
+if (typeof document !== "undefined") {
+  const find = (id) => document.getElementById(id);
+  let match = null;
+  const save = (name, text) => {
+    const link = document.createElement("a");
+    link.href = URL.createObjectURL(new Blob([text], { type: "text/csv;charset=utf-8" }));
+    link.download = `deadlock-${match.m || "match"}-${name}.csv`;
+    link.click();
+    setTimeout(() => URL.revokeObjectURL(link.href), 10000);
+  };
+  find("data").addEventListener("input", () => {
+    match = null;
+    let note = "Waiting for match data.";
+    if (find("data").value.trim()) {
+      try {
+        match = readMatch(find("data").value);
+        const source = match.s === "deadlock-api" ? "from deadlock-api" : match.s === "hud" ? "logged by the HUD" : "logged by the HUD, some may be missing";
+        note = `Match ${match.m}: ${match.p.length} players, ${match.t.length} points in time, ${match.b.length ? `${match.b.length} purchases ${source}` : "no purchases"}.`;
+      } catch (e) { note = e.message; }
+    }
+    find("status").textContent = note;
+    find("purchases").disabled = !match || !match.b.length;
+    find("timeline").disabled = !match || !match.t.length;
+  });
+  find("purchases").addEventListener("click", () => save("purchases", purchasesCsv(match)));
+  find("timeline").addEventListener("click", () => save("timeline", timelineCsv(match)));
+}
+</script>
+</html>
