@@ -3,7 +3,7 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-i6DNQOg+NzeKdt6MfSX8wyDRWXjWor99fxsaerpMTeE=' 'sha256-KPClrR1LE0mmuAR1LB7BwivW1NZFwhwg3OjrQpTvbac=' 'sha256-/V+2IKgVyLUwNIO0hdWxSQ5QEFFbLHpQpTaazGmwYAQ=' 'sha256-DU92fePvZbSpdnRzYJ28Ops2pl74JGpvsBDRhid7WRg=' 'sha256-BaT3MDHUIaYR6M429uVaAo297Ncf+gkLFVFJrNpDfBY=' 'sha256-18MnOBb9qYB6fqkCV5U6V7dB4hCS4lrNpPiZN3jdwmg='; connect-src wss: ws://127.0.0.1:47813; img-src data:; base-uri 'none'; form-action 'none'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-i6DNQOg+NzeKdt6MfSX8wyDRWXjWor99fxsaerpMTeE=' 'sha256-KPClrR1LE0mmuAR1LB7BwivW1NZFwhwg3OjrQpTvbac=' 'sha256-/V+2IKgVyLUwNIO0hdWxSQ5QEFFbLHpQpTaazGmwYAQ=' 'sha256-DU92fePvZbSpdnRzYJ28Ops2pl74JGpvsBDRhid7WRg=' 'sha256-BaT3MDHUIaYR6M429uVaAo297Ncf+gkLFVFJrNpDfBY=' 'sha256-zbJZ49ghbNsqPu9uUPpjAgEWz60n7paANnO7lFppwn0='; connect-src wss: ws://127.0.0.1:47813; img-src data:; base-uri 'none'; form-action 'none'">
 <meta name="robots" content="noindex">
 <meta name="referrer" content="no-referrer">
 <title>Observer HUD bridge</title>
@@ -1410,7 +1410,7 @@
       if (!message) return;
       if (message.t === "state") passState(message);
       // answers of the key rows and of MOVE AND RESIZE go out as they come; a repeated one is still an answer
-      else if (["people", "screen", "preview", "pending"].includes(message.t)) send(message);
+      else if (["people", "screen", "preview", "pending", "match"].includes(message.t)) send(message);
       else if (message.t === "relay") choose(message.url);
       else if (message.t === "unpair") unpair(message.id);
       else fromCard(message);
